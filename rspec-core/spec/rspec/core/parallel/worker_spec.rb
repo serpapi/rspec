@@ -109,6 +109,14 @@ module RSpec::Core::Parallel
         expect(worker.process_alive?(gone)).to be false
       end
 
+      it "takes a process it may not signal for a live one" do
+        allow(Process).to receive(:kill).with(0, 100).and_raise(Errno::EPERM)
+        expect(worker.process_alive?(100)).to be true
+
+        allow(Process).to receive(:kill).with(0, 100).and_raise(Errno::ESRCH)
+        expect(worker.process_alive?(100)).to be false
+      end
+
       it "still exits when it cannot say why (its stderr is gone too)" do
         stub_const("RSpec::Core::Parallel::Worker::COORDINATOR_POLL", 0.01)
         parents = [100, 1]

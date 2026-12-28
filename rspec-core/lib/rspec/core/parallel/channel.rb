@@ -37,8 +37,9 @@ module RSpec
 
           def send(message)
             packet = Marshal.dump(message)
-            # Two strings, written at once, rather than a copy of the packet.
-            @io.write("#{packet.bytesize}\n", packet)
+            # One string: given two, Ruby on Windows may keep them buffered
+            # despite `sync`, and `close` then raises EPIPE if the reader is gone.
+            @io.write("#{packet.bytesize}\n#{packet}")
           end
 
           def closed?

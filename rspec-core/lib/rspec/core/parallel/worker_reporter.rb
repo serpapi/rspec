@@ -22,6 +22,10 @@ module RSpec
         # RSpec's own, which the coordinator keeps, and what the result
         # payload carries anyway.
         NOT_COMPARED = (Metadata::RESERVED_KEYS + [:pending, :skip, :extra_failure_lines]).to_h { |key| [key, true] }.freeze
+        # A copy without what `Marshal` may not be able to dump: a subclass,
+        # instance variables, singleton methods. `to_s` alone is not enough: a
+        # `String` returns itself, singleton methods included.
+        PLAIN_STRING = lambda { |value| String.new(value.to_s) }.freeze
 
         def initialize(configuration, results, jobs, world=RSpec.world)
           super(configuration)
@@ -126,7 +130,7 @@ module RSpec
         # @private
         def forward(event, notification)
           if event == :message
-            @results.send([:message, Parallel.marshal_safe(notification.message) { |text| plain_string(text) }])
+            @results.send([:message, Parallel.marshal_safe(notification.message, &PLAIN_STRING)])
           else
             hash = notification.to_h
             @results.send([:deprecation, Parallel.marshal_safe(hash) { hash.transform_values { |v| v && plain_string(v) } }])
@@ -155,12 +159,12 @@ module RSpec
             :started_at          => Parallel.time_to_wire(result.started_at),
             :finished_at         => Parallel.time_to_wire(result.finished_at),
             :run_time            => result.run_time,
-            :pending_message     => Parallel.marshal_safe(result.pending_message) { |text| plain_string(text) },
+            :pending_message     => Parallel.marshal_safe(result.pending_message, &PLAIN_STRING),
             :pending_fixed       => result.pending_fixed,
             :exception           => RemoteException.payload_for(result.exception),
             :pending_exception   => RemoteException.payload_for(result.pending_exception),
-            :pending             => Parallel.marshal_safe(metadata[:pending]) { |reason| plain_string(reason) },
-            :skip                => Parallel.marshal_safe(metadata[:skip]) { |reason| plain_string(reason) },
+            :pending             => Parallel.marshal_safe(metadata[:pending], &PLAIN_STRING),
+            :skip                => Parallel.marshal_safe(metadata[:skip], &PLAIN_STRING),
             :extra_failure_lines => Parallel.marshal_safe(extra_lines) { Array(extra_lines).map { |line| plain_string(line) } },
             :metadata            => metadata_changes(metadata),
             :description         => plain_string(metadata[:description]),
@@ -256,11 +260,8 @@ module RSpec
         end
 
         # @private
-        # A copy without what `Marshal` may not be able to dump: a subclass,
-        # instance variables, singleton methods. `to_s` alone is not enough: a
-        # `String` returns itself, singleton methods included.
         def plain_string(value)
-          String.new(value.to_s)
+          PLAIN_STRING.call(value)
         end
       end
     end

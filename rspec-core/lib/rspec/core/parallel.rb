@@ -333,7 +333,10 @@ module RSpec
         when nil, true, false, Symbol, Integer, Float then return value
         end
 
-        Marshal.dump(value)
+        dump = Marshal.dump(value)
+        # JRuby dumps the name of an anonymous module (`#<Module:0x...>`)
+        # instead of raising; only loading it, here our own dump, fails.
+        Marshal.load(dump) if RUBY_ENGINE == 'jruby' && dump.include?('#<') # rubocop:disable Security/MarshalLoad
         value
       rescue StandardError
         yield value
