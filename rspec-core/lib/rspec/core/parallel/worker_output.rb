@@ -74,6 +74,7 @@ module RSpec
 
       private
 
+        # @private
         def read_stream(stream, limit)
           reader = (@readers[stream] ||= File.open(@paths[stream], 'rb'))
           loop do
@@ -98,7 +99,9 @@ module RSpec
         class Capture
           def initialize(paths, results)
             @results = results
-            @paths = paths
+            @out_path = paths[:out]
+            @err_path = paths[:err]
+            @out_size = @err_size = 0
             # The process's own streams, which processes it starts inherit,
             # not whatever `$stdout` and `$stderr` point to.
             # rubocop:disable-next Style/GlobalStdStream
@@ -107,14 +110,20 @@ module RSpec
               io.binmode
               io.sync = true
             end
-            @announced = { :out => 0, :err => 0 }
           end
 
+          # Called for every frame, most of which follow no output: allocates
+          # only when there is some to announce. Nothing needs flushing, as the
+          # process's own streams are synchronous; `$stdout` and `$stderr` may
+          # be an example's test doubles, so they are left alone.
           def send(message)
-            sizes = @paths.transform_values { |path| File.size(path) }
-            unless sizes == @announced
-              @results.send([:output, sizes])
-              @announced = sizes
+            # Of the files, which processes the worker started write to as well.
+            out_size = File.size(@out_path)
+            err_size = File.size(@err_path)
+            if out_size != @out_size || err_size != @err_size
+              @results.send([:output, { :out => out_size, :err => err_size }])
+              @out_size = out_size
+              @err_size = err_size
             end
             @results.send(message)
           end

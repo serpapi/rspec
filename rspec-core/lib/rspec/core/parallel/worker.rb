@@ -124,7 +124,9 @@ module RSpec
         def process_alive?(pid)
           Process.kill(0, pid)
           true
-        rescue Errno::ESRCH, Errno::EPERM
+        rescue Errno::EPERM
+          true # it exists, but this process may not signal it
+        rescue Errno::ESRCH
           false
         end
 
@@ -268,7 +270,7 @@ module RSpec
         # after.
         # @private
         def run_only(group, example_ids)
-          wanted = example_ids.to_h { |id| [id, true] }
+          wanted = example_ids.each_with_object({}) { |id, hash| hash[id] = true }
           filtered = RSpec.world.filtered_examples
           groups = group.descendants
           kept = groups.map { |each| filtered[each] }

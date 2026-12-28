@@ -30,7 +30,7 @@ module RSpec
           @world = world
           @group_started_at = nil
           @unforwarded_expectations = 0
-          @metadata_before = nil
+          @metadata_before = []
         end
 
         # @private
@@ -81,11 +81,13 @@ module RSpec
 
       private
 
+        # @private
         def forward_group_started(group)
           @group_started_at = Parallel.monotonic_time if group.top_level?
           @results.send([:group_started, group.id, descriptions(group.metadata)])
         end
 
+        # @private
         def forward_group_finished(group)
           duration = nil
           if group.top_level? && @group_started_at
@@ -95,16 +97,19 @@ module RSpec
           @results.send([:group_finished, group.id, duration])
         end
 
+        # @private
         def forward_example_started(example)
-          @metadata_before = metadata_snapshot(example.metadata)
+          snapshot_metadata(example.metadata)
           @results.send([:example_started, example.id])
         end
 
+        # @private
         def forward_example_finished(example)
           @results.send([:example_finished, example.id, result_payload(example)])
           poll_for_quit
         end
 
+        # @private
         # The coordinator asks workers to stop between examples (fail-fast,
         # interrupt) by writing `[:quit]` on the jobs channel. Anything else
         # is left for the worker's job loop.
@@ -118,15 +123,17 @@ module RSpec
           end
         end
 
+        # @private
         def forward(event, notification)
           if event == :message
-            @results.send([:message, Parallel.marshal_safe(notification.message, &:to_s)])
+            @results.send([:message, Parallel.marshal_safe(notification.message) { |text| plain_string(text) }])
           else
             hash = notification.to_h
-            @results.send([:deprecation, Parallel.marshal_safe(hash) { hash.transform_values { |v| v && v.to_s } }])
+            @results.send([:deprecation, Parallel.marshal_safe(hash) { hash.transform_values { |v| v && plain_string(v) } }])
           end
         end
 
+        # @private
         def forward_custom(event, notification)
           options = notification.respond_to?(:to_h) ? notification.to_h : {}
           Marshal.dump(options)
@@ -137,34 +144,58 @@ module RSpec
                                    "#{options.inspect[0, 500]}"])
         end
 
+        # @private
         def result_payload(example)
           result = example.execution_result
           metadata = example.metadata
+          extra_lines = metadata[:extra_failure_lines]
 
           {
             :status              => result.status,
             :started_at          => Parallel.time_to_wire(result.started_at),
             :finished_at         => Parallel.time_to_wire(result.finished_at),
             :run_time            => result.run_time,
-            :pending_message     => Parallel.marshal_safe(result.pending_message, &:to_s),
+            :pending_message     => Parallel.marshal_safe(result.pending_message) { |text| plain_string(text) },
             :pending_fixed       => result.pending_fixed,
             :exception           => RemoteException.payload_for(result.exception),
             :pending_exception   => RemoteException.payload_for(result.pending_exception),
-            :pending             => Parallel.marshal_safe(metadata[:pending], &:to_s),
-            :skip                => Parallel.marshal_safe(metadata[:skip], &:to_s),
-            :extra_failure_lines => Parallel.marshal_safe(metadata[:extra_failure_lines]) { |lines| Array(lines).map(&:to_s) },
-            :metadata            => metadata_changes(metadata)
-          }.merge(descriptions(metadata))
+            :pending             => Parallel.marshal_safe(metadata[:pending]) { |reason| plain_string(reason) },
+            :skip                => Parallel.marshal_safe(metadata[:skip]) { |reason| plain_string(reason) },
+            :extra_failure_lines => Parallel.marshal_safe(extra_lines) { Array(extra_lines).map { |line| plain_string(line) } },
+            :metadata            => metadata_changes(metadata),
+            :description         => plain_string(metadata[:description]),
+            :full_description    => plain_string(metadata[:full_description])
+          }
         end
 
-        # Each value with its hash, so that a value changed in place counts as
-        # changed too.
-        def metadata_snapshot(metadata)
-          metadata.each_with_object({}) do |(key, value), snapshot|
-            snapshot[key] = [value, hash_of(value)] unless NOT_COMPARED.key?(key)
+        # @private
+        # Each compared key, its value and the value's hash -- so that a value
+        # changed in place counts as changed too -- one after another in an
+        # array that is reused, as this is done for every example.
+        def snapshot_metadata(metadata)
+          @metadata_before.clear
+          metadata.each do |key, value|
+            @metadata_before.push(key, value, hash_of(value)) unless NOT_COMPARED.key?(key)
           end
         end
 
+        # @private
+        # Whether the metadata has the entries of the snapshot, in its order,
+        # as that of nearly every example does. When it does not,
+        # {#metadata_changes} finds out what changed, if anything.
+        def same_as_snapshot?(metadata)
+          index = 0
+          metadata.each do |key, value|
+            next if NOT_COMPARED.key?(key)
+            return false unless @metadata_before[index].equal?(key) && @metadata_before[index + 1].equal?(value) &&
+                                @metadata_before[index + 2] == hash_of(value)
+
+            index += 3
+          end
+          index == @metadata_before.size
+        end
+
+        # @private
         # @return [Hash, nil] what the example, its hooks or a worker listener
         #   did to its metadata: keys set (`:set`) or deleted (`:deleted`),
         #   each as the key's `inspect` and its own `Marshal` dump -- so that
@@ -173,8 +204,9 @@ module RSpec
         #   marshaled (`:unsent`, with the reason), which the coordinator
         #   leaves as they were.
         def metadata_changes(metadata)
-          before = @metadata_before || {}
-          @metadata_before = nil
+          return nil if same_as_snapshot?(metadata)
+
+          before = @metadata_before.each_slice(3).to_h { |key, value, hash| [key, [value, hash]] }
           changes = {}
           metadata.each do |key, value|
             next if NOT_COMPARED.key?(key) || unchanged?(before[key], value)
@@ -190,32 +222,45 @@ module RSpec
           changes.empty? ? nil : changes
         end
 
+        # @private
         def deleted_keys(before, metadata)
           before.keys.reject { |key| metadata.key?(key) }.filter_map { |key| (dump = marshaled(key)) && [key.inspect, dump] }
         end
 
+        # @private
         def unchanged?(snapshot, value)
           snapshot && snapshot[0].equal?(value) && snapshot[1] == hash_of(value)
         end
 
+        # @private
         def marshaled(value)
           Marshal.dump(value)
         rescue StandardError
           nil
         end
 
+        # @private
         def hash_of(value)
           value.hash
         rescue StandardError
           nil
         end
 
+        # @private
         # As this worker has them: generated by the matcher of a one-liner
         # (`it { is_expected.to ... }`) once the example ran, or computed
         # while the worker loaded the spec files itself.
         def descriptions(metadata)
-          { :description => String.new(metadata[:description].to_s),
-            :full_description => String.new(metadata[:full_description].to_s) }
+          { :description => plain_string(metadata[:description]),
+            :full_description => plain_string(metadata[:full_description]) }
+        end
+
+        # @private
+        # A copy without what `Marshal` may not be able to dump: a subclass,
+        # instance variables, singleton methods. `to_s` alone is not enough: a
+        # `String` returns itself, singleton methods included.
+        def plain_string(value)
+          String.new(value.to_s)
         end
       end
     end

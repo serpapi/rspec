@@ -264,9 +264,65 @@ module RSpec::Core
         end
 
         it "ignores an unreadable status file" do
-          allow(ExampleStatusPersister).to receive(:load_from).and_raise(Errno::EACCES)
+          allow(File).to receive(:foreach).and_raise(Errno::EACCES)
           expect(Parallel.units_for(all, config).map(&:group)).to eq(all)
         end
+      end
+    end
+
+    describe ".recorded_run_times", :isolated_directory do
+      before { config.example_status_persistence_file_path = "statuses.txt" }
+
+      def recorded(*lines)
+        File.write("statuses.txt", lines.map { |line| "#{line}\n" }.join)
+        Parallel.recorded_run_times(config)
+      end
+
+      it "reads the run times by example id, skipping rows without one" do
+        run_times = recorded(
+          "example_id          | status  | run_time           |",
+          "------------------- | ------- | ------------------ |",
+          "./a_spec.rb[1:1]    | passed  | 0.5 seconds        |",
+          "./a_spec.rb[1:2]    | unknown |                    |",
+          "",
+          "not a row",
+          "./a b_spec.rb[1:10] | failed  | 1 minute 2 seconds |"
+        )
+
+        expect(run_times).to eq("./a_spec.rb[1:1]" => 0.5, "./a b_spec.rb[1:10]" => 62.0)
+      end
+
+      it "finds the columns by their headers" do
+        run_times = recorded(
+          "run_time | status | example_id       |",
+          "-------- | ------ | ---------------- |",
+          "1 second | passed | ./a_spec.rb[1:1] |"
+        )
+
+        expect(run_times).to eq("./a_spec.rb[1:1]" => 1.0)
+      end
+
+      it "skips rows with a run time but no example id: truncated ones and ones where it is blank" do
+        run_times = recorded(
+          "run_time | status | example_id |",
+          "-------- | ------ | ---------- |",
+          "1 second |",
+          "1 second | passed |   |",
+          "2 seconds | passed | ./a_spec.rb[1:1] |"
+        )
+
+        expect(run_times).to eq("./a_spec.rb[1:1]" => 2.0)
+      end
+
+      it "is empty for a file without run times, an empty file, a missing one and none configured" do
+        expect(recorded("example_id | status |", "---------- | ------ |", "./a_spec.rb[1:1] | passed |")).to eq({})
+        expect(recorded).to eq({})
+
+        File.delete("statuses.txt")
+        expect(Parallel.recorded_run_times(config)).to eq({})
+
+        config.example_status_persistence_file_path = nil
+        expect(Parallel.recorded_run_times(config)).to eq({})
       end
     end
 
@@ -278,12 +334,47 @@ module RSpec::Core
         expect(Parallel.parse_duration("")).to be_nil
         expect(Parallel.parse_duration(nil)).to be_nil
       end
+
+      it "returns nil for a number without a unit and for text" do
+        expect(Parallel.parse_duration("1.5")).to be_nil
+        expect(Parallel.parse_duration("2 minutes")).to be_nil
+        expect(Parallel.parse_duration("some seconds")).to be_nil
+      end
     end
 
     describe ".marshal_safe" do
       it "returns values Marshal can dump and the block's value otherwise" do
         expect(Parallel.marshal_safe([1, "two"]) { :fallback }).to eq([1, "two"])
         expect(Parallel.marshal_safe(lambda {}) { |value| value.class }).to eq(Proc)
+      end
+
+      it "returns the block's value for strings that Marshal cannot dump" do
+        with_singleton_method = "a".dup
+        def with_singleton_method.shout; end
+        with_proc = "b".dup
+        with_proc.instance_variable_set(:@callback, lambda {})
+        of_anonymous_class = Class.new(String).new("c")
+
+        [with_singleton_method, with_proc, of_anonymous_class].each do |string|
+          expect(Parallel.marshal_safe(string) { :fallback }).to eq(:fallback)
+        end
+      end
+
+      it "returns a string Marshal can dump for one with a private singleton method or an anonymous module" do
+        with_private_method = String.new("hi")
+        class << with_private_method
+          private
+
+          def secret; end
+        end
+        with_anonymous_module = String.new("hi")
+        with_anonymous_module.extend(Module.new)
+
+        [with_private_method, with_anonymous_module].each do |string|
+          safe = Parallel.marshal_safe(string) { |value| String.new(value.to_s) }
+
+          expect(Marshal.load(Marshal.dump(safe))).to eq("hi")
+        end
       end
     end
 

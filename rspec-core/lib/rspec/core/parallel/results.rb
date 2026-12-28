@@ -25,14 +25,12 @@ module RSpec
           return unless payload
 
           apply_metadata(example.metadata, payload[:metadata])
-          example.assign_execution_result(
-            payload.merge(
-              :started_at        => Parallel.time_from_wire(payload[:started_at]),
-              :finished_at       => Parallel.time_from_wire(payload[:finished_at]),
-              :exception         => RemoteException.rebuild(payload[:exception]),
-              :pending_exception => RemoteException.rebuild(payload[:pending_exception])
-            )
-          )
+          # Nothing else holds the payload any more, so it is converted in place.
+          payload[:started_at] = Parallel.time_from_wire(payload[:started_at])
+          payload[:finished_at] = Parallel.time_from_wire(payload[:finished_at])
+          payload[:exception] = RemoteException.rebuild(payload[:exception])
+          payload[:pending_exception] = RemoteException.rebuild(payload[:pending_exception])
+          example.assign_execution_result(payload)
         end
 
         # What a worker sent of an example's metadata changes, loaded one by

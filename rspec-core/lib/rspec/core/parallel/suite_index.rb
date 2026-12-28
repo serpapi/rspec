@@ -10,7 +10,7 @@ module RSpec
         def initialize(world, &on_unknown)
           @world = world
           @on_unknown = on_unknown
-          @unknown_ids = []
+          @unknown_ids = {}
         end
 
         def with_example(id, &block)
@@ -27,9 +27,9 @@ module RSpec
         # suite exist only in the worker that defined them.
         def with_known(target, id)
           return yield(target) if target
-          return if @unknown_ids.include?(id)
+          return if @unknown_ids.key?(id)
 
-          @unknown_ids << id
+          @unknown_ids[id] = true
           @on_unknown.call("A parallel worker reported results for #{id}, which was not defined when the suite was " \
                            "loaded; examples and groups defined at run time cannot be reported by `--parallel`.")
         end

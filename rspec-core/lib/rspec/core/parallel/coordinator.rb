@@ -56,6 +56,9 @@ module RSpec
           @reaper_class = options.fetch(:reaper) { Reaper }
           @reaper = nil
           @workers = []
+          @readers = {}.compare_by_identity
+          @reader_ios = []
+          @workers_seen = 0
           @results = Results.new
           @quitting = false
           @termination_signal = nil
@@ -156,9 +159,9 @@ module RSpec
         end
 
         def wait_for_results
-          readers = @workers.reject { |worker| worker.done? || worker.results.eof? || worker.results.closed? }
+          ios = reader_ios
 
-          if readers.empty?
+          if ios.empty?
             # Each worker left is exiting (its results pipe is at its end) or
             # was given up on: all there is to do is reap it or enforce its
             # deadline, and an exiting worker is reapable within moments.
@@ -167,10 +170,23 @@ module RSpec
             return
           end
 
-          ready, = IO.select(readers.map { |worker| worker.results.io }, nil, nil, @tick)
-          Array(ready).each do |io|
-            receive_from(readers.find { |worker| worker.results.io.equal?(io) })
+          ready, = IO.select(ios, nil, nil, @tick)
+          ready&.each { |io| receive_from(@readers[io]) }
+        end
+
+        # @private
+        # The results pipes still to be read, listed anew only when that
+        # changes: a worker that is done or whose pipe is at its end or closed
+        # stays so, and replacements are added at the end of `@workers`.
+        def reader_ios
+          seen = @workers_seen
+          while (worker = @workers[@workers_seen])
+            @readers[worker.results.io] = worker
+            @workers_seen += 1
           end
+          gone = @readers.reject! { |_io, reader| reader.done? || reader.results.eof? || reader.results.closed? }
+          @reader_ios = @readers.keys if gone || @workers_seen > seen
+          @reader_ios
         end
 
         def receive_from(worker)
@@ -230,6 +246,11 @@ module RSpec
         def expectations(count)
           reporter = @configuration.reporter
           return unless reporter.respond_to?(:increment_expectation_count)
+
+          # At once if it takes a count. `arity` does not tell: that of a
+          # method that ignores its arguments (`*`) is the same.
+          takes_count = reporter.method(:increment_expectation_count).parameters.dig(0, 0) == :opt
+          return reporter.increment_expectation_count(count) if takes_count
 
           count.times { reporter.increment_expectation_count }
         end

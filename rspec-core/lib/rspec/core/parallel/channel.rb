@@ -11,6 +11,7 @@ module RSpec
       module Channel
         ENCODING = Marshal.dump("").encoding
         CHUNK_SIZE = 65_536
+        NO_MESSAGES = [].freeze
 
         # Raised when the peer wrote something that is not a frame.
         class ProtocolError < StandardError; end
@@ -36,7 +37,8 @@ module RSpec
 
           def send(message)
             packet = Marshal.dump(message)
-            @io.write("#{packet.bytesize}\n#{packet}")
+            # Two strings, written at once, rather than a copy of the packet.
+            @io.write("#{packet.bytesize}\n", packet)
           end
 
           def closed?
@@ -57,6 +59,9 @@ module RSpec
             @io.binmode
             @io.set_encoding ENCODING
             @buffer = String.new(:encoding => ENCODING)
+            # Reused by every read: a worker polls its jobs channel after each
+            # example, nearly always to find nothing.
+            @chunk = String.new(:capacity => CHUNK_SIZE, :encoding => ENCODING)
             @offset = 0
             @pending = []
             @eof = false
@@ -76,9 +81,12 @@ module RSpec
           end
 
           # Reads what is available without blocking.
-          # @return [Array<Array(Object, Integer)>] decoded messages with their frame size in bytes
+          # @return [Array<Array(Object, Integer)>] decoded messages with their frame size in bytes;
+          #   a shared, frozen array when nothing is buffered
           def drain
             read_available
+            return NO_MESSAGES if @buffer.bytesize == @offset
+
             messages = []
             while (frame = next_frame)
               messages << frame
@@ -132,8 +140,9 @@ module RSpec
           # On macOS a read that waits for the pipe while the writer copies a
           # large frame into it fails with EINTR when a signal arrives, such as
           # the SIGCHLD of a worker exiting. Nothing was read, so it is retried.
+          # @return [String, Symbol, nil] what was read, valid until the next read
           def read_chunk
-            @io.read_nonblock(CHUNK_SIZE, :exception => false)
+            @io.read_nonblock(CHUNK_SIZE, @chunk, :exception => false)
           rescue Errno::EINTR
             :interrupted
           end
@@ -144,7 +153,11 @@ module RSpec
           def compact
             return if @offset.zero?
 
-            @buffer = @buffer.byteslice(@offset, @buffer.bytesize - @offset)
+            if @offset == @buffer.bytesize
+              @buffer.clear
+            else
+              @buffer = @buffer.byteslice(@offset, @buffer.bytesize - @offset)
+            end
             @offset = 0
           end
 

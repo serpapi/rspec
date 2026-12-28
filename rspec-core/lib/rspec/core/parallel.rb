@@ -11,6 +11,11 @@ module RSpec
     # @private
     module Parallel
       DURATION = /(?:(\d+) minutes? )?([\d.]+) seconds?/
+      # A duration that starts with its seconds: what `String#to_f` reads.
+      SECONDS_ONLY = /\A[\d.]+ second/
+      # Between the columns of the example status persistence file, as
+      # `ExampleStatusParser` splits them.
+      STATUS_COLUMN_SEPARATOR = /\s+\|\s+?/
 
       # Raised -- as the failure of the example a worker was running, or as
       # an error outside of examples -- when a parallel worker is lost:
@@ -193,22 +198,43 @@ module RSpec
         slices
       end
 
+      # Reads the example status persistence file line by line, keeping only
+      # the run times: `ExampleStatusPersister.load_from` would build a hash
+      # of every column for each of what can be hundreds of thousands of rows.
+      # @return [Hash{String => Float}] seconds by example id
       # @private
       def self.recorded_run_times(configuration)
         path = configuration.example_status_persistence_file_path
         return {} unless path
 
-        ExampleStatusPersister.load_from(path).each_with_object({}) do |example, hash|
-          seconds = parse_duration(example[:run_time])
-          hash[example[:example_id]] = seconds if seconds
+        run_times = {}
+        id_column = time_column = nil
+        File.foreach(path).with_index do |line, index|
+          next if index == 1 # the divider below the headers
+
+          cells = line.split(STATUS_COLUMN_SEPARATOR, -1)
+          if index.zero?
+            headers = cells.grep(/\S/)
+            id_column = headers.index("example_id")
+            time_column = headers.index("run_time")
+            return run_times unless id_column && time_column
+          elsif (seconds = parse_duration(cells[time_column]))
+            id = cells[id_column].to_s.strip # none in a truncated row
+            run_times[id] = seconds unless id.empty?
+          end
         end
+        run_times
       rescue SystemCallError
         {}
       end
 
+      # @return [Float, nil] seconds
       # @private
       def self.parse_duration(string)
-        match = DURATION.match(string.to_s)
+        string = string.to_s
+        return string.to_f if string.match?(SECONDS_ONLY)
+
+        match = DURATION.match(string)
         return nil unless match
 
         (match[1].to_i * 60) + match[2].to_f
@@ -296,10 +322,17 @@ module RSpec
         handlers.each { |signal, previous| trap(signal, previous) }
       end
 
+      # Only values that cannot have singleton methods or instance variables
+      # are returned without trying to serialize them. A string can have both,
+      # and be extended with an anonymous module.
       # @return the value when `Marshal` can serialize it, otherwise what the
       #   block makes of it
       # @private
       def self.marshal_safe(value)
+        case value
+        when nil, true, false, Symbol, Integer, Float then return value
+        end
+
         Marshal.dump(value)
         value
       rescue StandardError

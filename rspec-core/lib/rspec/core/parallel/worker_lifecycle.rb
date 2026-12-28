@@ -73,7 +73,8 @@ module RSpec
           @workers.each do |worker|
             next unless worker.deadline
 
-            since = [turn_started, worker.deadline_set_at].compact.max
+            since = worker.deadline_set_at
+            since = turn_started if turn_started && (since.nil? || turn_started > since)
             paused = current - since - @tick - Parallel::PAUSE_TOLERANCE
             worker.postpone(paused) if paused > 0
           end

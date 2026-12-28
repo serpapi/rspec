@@ -34,6 +34,7 @@ module RSpec
         CONTEXT_FREE = [:message, :deprecation, :custom].freeze
         # Shown under the groups it was printed in; outside any, as it comes.
         OUTSIDE_GROUPS = (CONTEXT_FREE + [:output]).freeze
+        OUTCOMES = { :passed => :example_passed, :failed => :example_failed, :pending => :example_pending }.freeze
 
         Event = Struct.new(:kind, :target, :payload, :bytes)
 
@@ -89,11 +90,17 @@ module RSpec
           @sequenced
         end
 
+        # Without sequencing nothing is ever queued, so the notifications below
+        # reach the reporter without an {Event} being made of each.
         def group_started(worker, group, bytes=0)
+          return group_started_now(worker, group) unless @sequenced
+
           push(worker, Event.new(:group_started, group, nil, bytes)) { |stream| stream.depth += 1 }
         end
 
         def group_finished(worker, group, duration, bytes=0)
+          return group_finished_now(worker, group, duration) unless @sequenced
+
           push(worker, Event.new(:group_finished, group, duration, bytes)) do |stream|
             stream.depth -= 1
             stream.complete = true if stream.depth <= 0
@@ -101,27 +108,39 @@ module RSpec
         end
 
         def example_started(worker, example, bytes=0)
+          return example_started_now(worker, example) unless @sequenced
+
           push(worker, Event.new(:example_started, example, nil, bytes))
         end
 
         def example_finished(worker, example, bytes=0)
+          return example_finished_now(worker, example) unless @sequenced
+
           push(worker, Event.new(:example_finished, example, nil, bytes))
         end
 
         def message(worker, message, bytes=0)
+          return @reporter.message(message) unless @sequenced
+
           push(worker, Event.new(:message, nil, message, bytes))
         end
 
         def deprecation(worker, hash, bytes=0)
+          return @reporter.deprecation(hash) unless @sequenced
+
           push(worker, Event.new(:deprecation, nil, hash, bytes))
         end
 
         def custom(worker, event, options, bytes=0)
+          return @reporter.publish(event, options) unless @sequenced
+
           push(worker, Event.new(:custom, event, options, bytes))
         end
 
         # What the worker printed to `stream` (`:out` or `:err`).
         def output(worker, stream, bytes)
+          return output_now(worker, stream, bytes) unless @sequenced
+
           push(worker, Event.new(:output, stream, bytes, bytes.bytesize))
         end
 
@@ -154,6 +173,47 @@ module RSpec
 
       private
 
+        # @private
+        def group_started_now(worker, group)
+          stream = stream_of(worker)
+          stream.depth += 1
+          show(stream)
+          open_group(stream, group)
+        end
+
+        # @private
+        def group_finished_now(worker, group, duration)
+          stream = stream_of(worker)
+          stream.depth -= 1
+          show(stream)
+          close_group(stream, group, duration)
+          @streams.delete(worker) if stream.depth <= 0
+        end
+
+        # @private
+        def example_started_now(worker, example)
+          show(stream_of(worker))
+          @reporter.example_started(example)
+        end
+
+        # @private
+        def example_finished_now(worker, example)
+          show(stream_of(worker))
+          report_finished(example)
+        end
+
+        # @private
+        def output_now(worker, target, bytes)
+          stream = @streams[worker]
+          show(stream) if stream && stream.depth > 0 && stream.open_groups.any?
+          @write_output.call(target, bytes)
+        end
+
+        # @private
+        def stream_of(worker)
+          @streams[worker] ||= Stream.new(worker)
+        end
+
         def push(worker, event)
           stream = @streams[worker]
 
@@ -162,7 +222,7 @@ module RSpec
             return deliver(Stream.new(worker), event)
           end
 
-          stream ||= (@streams[worker] = Stream.new(worker))
+          stream ||= stream_of(worker)
           yield stream if block_given?
 
           if live?(stream)
@@ -175,8 +235,6 @@ module RSpec
         end
 
         def live?(stream)
-          return true unless @sequenced
-
           @live = stream if @live.nil?
           @live.equal?(stream)
         end
@@ -209,7 +267,7 @@ module RSpec
           elsif event.kind == :output && stream.open_groups.empty?
             @write_output.call(event.target, event.payload)
           else
-            switch_to(stream) unless @visible.equal?(stream)
+            show(stream)
             deliver_in_context(stream, event)
           end
 
@@ -218,24 +276,34 @@ module RSpec
 
         def deliver_in_context(stream, event)
           case event.kind
-          when :group_started
-            @reporter.example_group_started(event.target)
-            stream.open_groups.push(event.target)
-            @visible_groups.push(event.target)
-          when :group_finished
-            @reporter.example_group_finished(event.target)
-            stream.open_groups.pop
-            @visible_groups.pop
-            record_duration(event.target, event.payload) if event.payload
-          when :example_started
-            @reporter.example_started(event.target)
-          when :output
-            @write_output.call(event.target, event.payload)
-          when :example_finished
-            @apply_result.call(event.target)
-            @reporter.example_finished(event.target)
-            @reporter.__send__(:"example_#{event.target.execution_result.status}", event.target)
+          when :group_started    then open_group(stream, event.target)
+          when :group_finished   then close_group(stream, event.target, event.payload)
+          when :example_started  then @reporter.example_started(event.target)
+          when :example_finished then report_finished(event.target)
+          when :output           then @write_output.call(event.target, event.payload)
           end
+        end
+
+        # @private
+        def open_group(stream, group)
+          @reporter.example_group_started(group)
+          stream.open_groups.push(group)
+          @visible_groups.push(group)
+        end
+
+        # @private
+        def close_group(stream, group, duration)
+          @reporter.example_group_finished(group)
+          stream.open_groups.pop
+          @visible_groups.pop
+          record_duration(group, duration) if duration
+        end
+
+        # @private
+        def report_finished(example)
+          @apply_result.call(example)
+          @reporter.example_finished(example)
+          @reporter.__send__(OUTCOMES.fetch(example.execution_result.status), example)
         end
 
         # Measured in the worker that ran it; a group split across workers
@@ -262,7 +330,11 @@ module RSpec
           end
         end
 
-        def switch_to(stream)
+        # @private
+        # Makes `stream` the one whose groups formatters see as open.
+        def show(stream)
+          return if @visible.equal?(stream)
+
           close_visible
           stream.open_groups.each { |group| @reporter.example_group_started(group) }
           @visible_groups = stream.open_groups.dup
