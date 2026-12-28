@@ -44,12 +44,12 @@ module RSpec
         end
 
         # @private
-        def matches?(event_proc)
+        def matches?(event_proc, &_)
           raise_block_syntax_error if block_given?
           perform_change(event_proc) && change_details.changed?
         end
 
-        def does_not_match?(event_proc)
+        def does_not_match?(event_proc, &_)
           raise_block_syntax_error if block_given?
           perform_change(event_proc) && !change_details.changed?
         end
@@ -419,7 +419,7 @@ module RSpec
           end
         end
 
-        if RSpec::Support::RubyFeatures.ripper_supported?
+        if RSpec::Support::RubyFeatures.parser_supported?
           def extract_value_block_snippet
             return nil unless @value_proc
             Expectations::BlockSnippetExtractor.try_extracting_single_line_body_of(@value_proc, @matcher_name)

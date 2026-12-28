@@ -170,16 +170,26 @@ module RSpec
 
         def actual_collection_includes?(expected_item)
           return actual.scan(expected_item).size > 0 if Regexp === expected_item && String === actual
+          return false if String === actual && !expected_item.respond_to?(:to_str, true)
           return true if actual.include?(expected_item)
 
           # String lacks an `any?` method...
           return false unless actual.respond_to?(:any?)
 
+          # Some objects don't support iteration (e.g. Float, Time, etc.)
+          return false if non_iterable_range?(actual)
+
           actual.any? { |value| values_match?(expected_item, value) }
         end
 
         def count_enumerable(expected_item)
+          return actual.include?(expected_item) ? 1 : 0 if non_iterable_range?(actual)
           actual.count { |value| values_match?(expected_item, value) }
+        end
+
+        # Determines if actual is a range and contains elements that do not support iteration.
+        def non_iterable_range?(actual)
+          actual.is_a?(Range) && !actual.min.respond_to?(:succ)
         end
 
         def count_inclusions

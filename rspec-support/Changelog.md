@@ -1,5 +1,5 @@
 ### Development
-[Full Changelog](https://github.com/rspec/rspec/compare/rspec-support-v3.13.6...main)
+[Full Changelog](https://github.com/rspec/rspec/compare/rspec-support-v3.13.8...main)
 
 # 4.0.0.beta1 / 2026-02-18
 
@@ -16,10 +16,13 @@ Enhancements
 * Improve diff for `anything` matchers by hiding the value "anything" is matched
   against. (Karl Heitmann, rspec/rspec-mocks#599)
 
+### 3.13.8 / 2026-11-06
+[Full Changelog](http://github.com/rspec/rspec/compare/rspec-support-v3.13.7...rspec-support-v3.13.8)
+
 Bug Fixes:
 
 * Switch current thread data to alias/accessors to avoid issues with mocked systems.
-  (Jon Rowe, #610)
+  (Jon Rowe, rspec/rspec#610)
 * Always return a boolean from `RSpec::Support::Ruby.rbx?` and
  `RSpec::Support::Ruby.truffleruby?` (Phil Pirozhkov, rspec/rspec-support#486)
 
@@ -58,7 +61,7 @@ Bug Fixes:
 
 Bug Fixes:
 
-* Support for changes in diff-lcs and Ruby 3.4 in spec helpers. (Jon Rowe, #164 etc)
+* Support for changes in diff-lcs and Ruby 3.4 in spec helpers. (Jon Rowe, rspec/rspec#164 etc)
 
 ### 3.13.2 / 2024-12-02
 [Full Changelog](http://github.com/rspec/rspec/compare/rspec-support-v3.13.1...rspec-support-v3.13.2)

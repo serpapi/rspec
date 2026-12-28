@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 
 require 'rspec/support/reentrant_mutex'
-require 'thread_order'
 
 RSpec.describe RSpec::Support::Mutex do
   it "allows ::Mutex to be mocked" do
@@ -16,6 +15,14 @@ RSpec.describe RSpec::Support::ReentrantMutex do
   let!(:mutex) { described_class.new }
   let!(:order) { ThreadOrder.new }
   after { order.apocalypse! }
+
+  around do |example|
+    in_sub_process_if_possible do
+      require 'thread_order'
+      require 'timeout'
+      Timeout.timeout(15) { example.run }
+    end
+  end
 
   it 'can repeatedly synchronize within the same thread' do
     mutex.synchronize { mutex.synchronize { } }
@@ -35,6 +42,15 @@ RSpec.describe RSpec::Support::ReentrantMutex do
     order.declare(:thread) { mutex.synchronize { } }
     mutex.synchronize { order.pass_to :thread, :resume_on => :sleep }
     order.join_all
+  end
+
+  it 'will not raise if the thread waiting for the lock is killed' do
+    mutex.synchronize do
+      thread = Thread.new { mutex.synchronize { } }
+      Thread.pass until thread.status == 'sleep'
+      thread.kill
+      expect { thread.join(5) }.not_to raise_error
+    end
   end
 
   # On Ruby 3.1.3+, 3.2.0 and RUBY_HEAD the raise in this spec can

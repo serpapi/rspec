@@ -14,7 +14,7 @@ module RSpec
         @received = false
       end
 
-      def invoke(*_)
+      def invoke(*_, &_)
         @received = true
         @response
       end
@@ -167,6 +167,7 @@ module RSpec
       # @overload and_raise(ExceptionClass)
       # @overload and_raise(ExceptionClass, message)
       # @overload and_raise(exception_instance)
+      # @overload and_raise(ExceptionClass, cause: exception)
       #
       # Tells the object to raise an exception when the message is received.
       #
@@ -183,11 +184,13 @@ module RSpec
       #   allow(car).to receive(:go).and_raise(OutOfGas)
       #   allow(car).to receive(:go).and_raise(OutOfGas, "At least 2 oz of gas needed to drive")
       #   allow(car).to receive(:go).and_raise(OutOfGas.new(2, :oz))
+      #   allow(car).to receive(:go).and_raise(OutOfGas, cause: EmptyTank.new)
       def and_raise(*args)
         raise_already_invoked_error_if_necessary(__method__)
         self.terminal_implementation_action = Proc.new { raise(*args) }
         nil
       end
+      ruby2_keywords(:and_raise) if respond_to?(:ruby2_keywords, true)
 
       # @overload and_throw(symbol)
       # @overload and_throw(symbol, object)
@@ -230,6 +233,10 @@ module RSpec
       # Constrain a message expectation to be received a specific number of
       # times.
       #
+      # If the message is received too many times, a {MockExpectationError}
+      # will be raised immediately. This usually stops the rest of the example
+      # from running, but not always. See the {MockExpectationError} documentation.
+      #
       # @return [MessageExpectation] self, to support further chaining.
       # @example
       #   expect(dealer).to receive(:deal_card).exactly(10).times
@@ -262,6 +269,10 @@ module RSpec
       # Constrain a message expectation to be received at most a specific
       # number of times.
       #
+      # If the message is received too many times, a {MockExpectationError}
+      # will be raised immediately. This usually stops the rest of the example
+      # from running, but not always. See the {MockExpectationError} documentation.
+      #
       # @return [MessageExpectation] self, to support further chaining.
       # @example
       #   expect(dealer).to receive(:deal_card).at_most(10).times
@@ -287,16 +298,27 @@ module RSpec
 
       # Expect a message not to be received at all.
       #
+      # If the message is received anyway, a {MockExpectationError}
+      # will be raised immediately. This usually stops the rest of the example
+      # from running, but not always. See the {MockExpectationError} documentation.
+      #
       # @return [MessageExpectation] self, to support further chaining.
       # @example
       #   expect(car).to receive(:stop).never
-      def never
+      def never(&block)
         error_generator.raise_double_negation_error("expect(obj)") if negative?
+
+        raise_negated_block_error if block || implementation.inner_action
+
         @expected_received_count = 0
         self
       end
 
       # Expect a message to be received exactly one time.
+      #
+      # If the message is received more than that, a {MockExpectationError}
+      # will be raised immediately. This usually stops the rest of the example
+      # from running, but not always. See the {MockExpectationError} documentation.
       #
       # @return [MessageExpectation] self, to support further chaining.
       # @example
@@ -309,6 +331,10 @@ module RSpec
 
       # Expect a message to be received exactly two times.
       #
+      # If the message is received more than that, a {MockExpectationError}
+      # will be raised immediately. This usually stops the rest of the example
+      # from running, but not always. See the {MockExpectationError} documentation.
+      #
       # @return [MessageExpectation] self, to support further chaining.
       # @example
       #   expect(car).to receive(:go).twice
@@ -319,6 +345,10 @@ module RSpec
       end
 
       # Expect a message to be received exactly three times.
+      #
+      # If the message is received more than that, a {MockExpectationError}
+      # will be raised immediately. This usually stops the rest of the example
+      # from running, but not always. See the {MockExpectationError} documentation.
       #
       # @return [MessageExpectation] self, to support further chaining.
       # @example
@@ -399,6 +429,12 @@ module RSpec
         "#<#{self.class} #{error_generator.intro}.#{message}#{args_description}>"
       end
       alias inspect to_s
+
+    private
+
+      def raise_negated_block_error
+        raise "Implementation blocks are not supported with negative message expectations"
+      end
 
       # Implementation details is a long module
       # rubocop:disable Metrics/ModuleLength
@@ -690,6 +726,9 @@ module RSpec
 
         def inner_implementation_action=(action)
           return unless action
+
+          raise_negated_block_error if negative?
+
           warn_about_stub_override if implementation.inner_action
           implementation.inner_action = action
         end

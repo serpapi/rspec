@@ -1,5 +1,20 @@
 ### Development
-[Full Changelog](https://github.com/rspec/rspec/compare/rspec-core-v3.13.6...main)
+[Full Changelog](https://github.com/rspec/rspec/compare/rspec-core-v3.13.7...main)
+
+Enhancements:
+
+* Add `--only-pending` to run only pending examples. (Jesse vonBergen, rspec/rspec#109)
+
+Breaking changes:
+
+* Support RR > 3.0, removes support for older versions. (Phil Pirozhkov, rspec/rspec#372)
+
+Bug Fixes:
+
+* Exclude examples matching any exclusion filter, rather than only those
+  matching all of them, so several areas such as slow, flaky and legacy
+  specs can be skipped at once. (Andrew Fader, rspec/rspec#358)
+* Ensure formatters properly close and reset output sync. (Ryan Ahearn, rspec/rspec#108)
 
 Enhancements:
 
@@ -93,6 +108,14 @@ Enhancements:
 * Expand `RSpec::Core::Configuration#warnings=` to take `:all`, `:deprecations_only` and `:none`
   options. (Jean Boussier, rspec/rspec#161)
 
+### 3.13.7 / 2026-11-06
+[Full Changelog](http://github.com/rspec/rspec/compare/rspec-core-v3.13.6...rspec-core-v3.13.7)
+
+Bug Fixes:
+
+* Apply `config.extend` modules to example groups before `config.include` modules so
+  shared contexts added with `config.include_context` can use extended methods. (Ngan Pham, rspec/rspec#353)
+
 ### 3.13.6 / 2025-10-19
 [Full Changelog](http://github.com/rspec/rspec/compare/rspec-core-v3.13.5...rspec-core-v3.13.6)
 
@@ -106,7 +129,7 @@ Bug Fixes:
 
 Bug Fixes:
 
-* Fix finding failed lines from frozen backtrace arrays. (Jon Rowe, #225)
+* Fix finding failed lines from frozen backtrace arrays. (Jon Rowe, rspec/rspec#225)
 
 ### 3.13.4 / 2025-05-27
 [Full Changelog](http://github.com/rspec/rspec/compare/rspec-core-v3.13.3...rspec-core-v3.13.4)
