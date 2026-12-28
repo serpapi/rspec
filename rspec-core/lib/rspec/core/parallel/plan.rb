@@ -21,8 +21,8 @@ module RSpec
           return if @configuration.parallel_preload? && !Parallel.spawning?
           return @postponed_by = '`config.parallel_workers`' if @configuration.parallel_workers.nil?
           # Such a run aborts, with `exit!`, as soon as the spec files have loaded.
-          if @configuration.only_failures_but_not_configured?
-            return @postponed_by = '`config.example_status_persistence_file_path` (for `--only-failures`)'
+          if @configuration.only_flag_but_not_configured?
+            return @postponed_by = '`config.example_status_persistence_file_path` (for `--only-failures` / `--only-pending`)'
           end
 
           @decided = true

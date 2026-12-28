@@ -1,6 +1,13 @@
 require 'rspec/core/parallel/coordinator'
 require 'support/aruba_support'
+require 'delegate'
+require 'etc'
 require 'json'
+# Loaded here rather than by the worker threads that need them (`io/console`
+# is what `error_highlight` loads to format an exception): two that do so at
+# once can load a file twice, or make Ruby 3.0 warn.
+require 'digest/sha2'
+require 'io/console'
 
 # Runs `rspec` in a process of its own, where the `--require`d files load
 # afresh. Given at most 60 seconds.
@@ -20,12 +27,319 @@ module ParallelRunProcess
   end
 end
 
+# Compares the output of runs.
+module ParallelRunOutput
+  # On JRuby `Example#run` rescues every exception, `SystemExit` and `NoMemoryError` included.
+  EXIT_FAILS_EXAMPLE = RSpec::Support::Ruby.jruby? && 'an example that calls `exit` fails on JRuby, also in a serial run'
+
+  # Timing differs between runs, and failures are numbered in the order they
+  # are reported, which for a parallel run is the order groups finish in.
+  # Frames below the spec files differ too because these specs run RSpec
+  # inside RSpec (the worker's stack goes through the coordinator's fork).
+  def normalize(output)
+    output.
+      gsub(/Finished in .*$/, 'Finished in X').
+      gsub(/\d+\.\d+ seconds/, 'X seconds').
+      gsub(/\d+(\.\d+)? seconds? average.*$/, 'X average').
+      gsub(/\(FAILED - \d+\)/, '(FAILED - N)').
+      gsub(/^(\s*)\d+(\.\d+)?\) /, '\\1N) ').
+      lines.reject { |line| line =~ /^\s*# / && line !~ %r{# \./spec/} }.join
+  end
+
+  def group_blocks(documentation_output)
+    body = documentation_output.split(/^Failures:$|^Pending:/).first
+    body.split(/\n(?=\S)/).map(&:strip).reject(&:empty?).reject { |block| block.start_with?("Randomized") }
+  end
+end
+
+# Runs `rspec --parallel` in this process, workers included: the runner and its
+# coordinator on the calling thread, and in place of each `rspec` process that
+# the coordinator starts where Ruby has no `fork`, a thread that does what such
+# a process does, on the same pipes and with a configuration, a world and
+# standard streams of its own. Works on every platform.
+module ParallelRunInThreads
+  module WaitUntil
+    def wait_until
+      deadline = RSpec::Core::Parallel.monotonic_time + 10
+      until yield
+        raise "Waited for too long" if RSpec::Core::Parallel.monotonic_time > deadline
+
+        sleep 0.005
+      end
+    end
+  end
+
+  # What a worker process has to itself: the threads it starts belong to it too.
+  class Worker < ThreadGroup
+    include WaitUntil
+
+    Status = Struct.new(:exitstatus, :termsig) do
+      def success?
+        exitstatus == 0
+      end
+
+      def exited?
+        termsig.nil?
+      end
+
+      def signaled?
+        !exited?
+      end
+    end
+
+    attr_reader :configuration, :world, :stdout, :stderr
+
+    def initialize(helpers)
+      super()
+      @configuration = RSpec::Core::Configuration.new
+      @world = RSpec::Core::World.new(@configuration)
+      LoadsAlone.apply_to(@configuration)
+      @configuration.include(InWorker)
+      @configuration.include(helpers)
+      @stdout, @stderr = Array.new(2) { File.open(File::NULL, 'w') }
+      @traps = {}
+    end
+
+    # As `SpawnedWorker.run` does with the streams, environment and arguments of its process.
+    def start(settings, args, jobs, results)
+      @thread = Thread.new do
+        add(Thread.current)
+        Thread.current.report_on_exception = false
+        run(settings, args, jobs, results)
+      rescue SystemExit => e
+        @status = Status.new(e.status)
+      rescue SignalException => e
+        @status = Status.new(nil, e.signo)
+      ensure
+        (list - [Thread.current]).each(&:kill)
+        [jobs, results, @stdout, @stderr].each(&:close)
+      end
+    end
+
+    def status
+      @status || Status.new(1) unless @thread.alive?
+    end
+
+    def exit_now(status)
+      @status = Status.new(status)
+      @thread.kill
+    end
+
+    def kill(signal)
+      @status ||= Status.new(nil, Signal.list.fetch(signal))
+      @thread.kill
+    end
+
+    def interrupt
+      @traps.fetch('INT').call
+    end
+
+    # Unlike `Thread#join`, does not raise what ended the thread.
+    def wait
+      wait_until { !@thread.alive? }
+    end
+
+  private
+
+    def run(settings, args, jobs, results)
+      loading = RSpec::Core::Parallel::Worker::LoadReporter.new(@configuration)
+      worker = RSpec::Core::Parallel::Worker.new(
+        settings[:number], nil, jobs, results,
+        :configuration => @configuration, :world => @world, :loading => loading, :output => settings[:output],
+        :coordinator => settings[:coordinator], :ppid => Process.method(:pid), :exit_now => method(:exit_now),
+        :trap => lambda { |signal, _command=nil, &handler| @traps[signal] = handler }
+      )
+      worker.capture_output
+      worker.report_started
+      @configuration.reporter = loading
+      RSpec::Core::Parallel::SpawnedWorker.configure(args, settings, @configuration)
+      worker.run
+    end
+  end
+
+  # The part of `Process` the coordinator uses, for workers that are threads.
+  class Workers
+    def initialize(helpers)
+      @helpers = helpers
+      @workers = {}
+    end
+
+    def spawn(environment, _ruby, _load_path, _script, *args, **streams)
+      # Copies, as a new process has: the coordinator closes its own.
+      jobs = RSpec::Core::Parallel::Channel::Reader.new(streams.fetch(:in).dup)
+      results = RSpec::Core::Parallel::Channel::Writer.new(streams.fetch(:out).dup)
+      worker = Worker.new(@helpers)
+      worker.start(RSpec::Core::Parallel::SpawnedWorker.settings(environment), args, jobs, results)
+      pid = 40_000 + @workers.size
+      @workers[pid] = worker
+      pid
+    end
+
+    def waitpid2(pid, _flags)
+      status = @workers.fetch(pid).status
+      status && [pid, status]
+    end
+
+    def kill(signal, pid)
+      @workers.fetch(pid).kill(signal)
+    end
+
+    def count
+      @workers.size
+    end
+
+    def stop
+      @workers.each_value { |worker| worker.kill('KILL') }.each_value(&:wait)
+    end
+  end
+
+  # `RSpec.configuration` and `RSpec.world` in a worker's threads are the worker's.
+  module Globals
+    def configuration
+      worker = Thread.current.group
+      worker.is_a?(Worker) ? worker.configuration : super
+    end
+
+    def world
+      worker = Thread.current.group
+      worker.is_a?(Worker) ? worker.world : super
+    end
+  end
+  RSpec.singleton_class.prepend(Globals)
+
+  # Standard output or error: a worker's own in its threads.
+  class Stream < Delegator
+    def initialize(name, stream)
+      @name = name
+      super(stream)
+    end
+
+    # Takes a block, unused, because `Delegator` passes one and Ruby 3.4 warns about blocks that are ignored.
+    def __getobj__(&_no_stream)
+      worker = Thread.current.group
+      worker.is_a?(Worker) ? worker.public_send(@name) : @stream
+    end
+
+    def __setobj__(stream)
+      @stream = stream
+    end
+
+    def dup
+      __getobj__.dup
+    end
+  end
+
+  # One thread at a time: defining a group names a constant after it that is
+  # not in use yet, and processes have constants of their own.
+  module LoadsAlone
+    LOADING = Mutex.new
+
+    # `Configuration#extend` is for example groups.
+    def self.apply_to(configuration)
+      configuration.singleton_class.include(self)
+    end
+
+    def load_spec_files
+      LOADING.synchronize { super }
+    end
+  end
+
+  # What examples do to their process they do to their worker here.
+  module InWorker
+    def exit!(status=0)
+      Thread.current.group.exit_now(status)
+    end
+
+    def interrupt_process
+      Thread.current.group.interrupt
+    end
+
+    # The mocks of this very suite are not meant to be shared between threads.
+    def setup_mocks_for_rspec; end
+
+    def verify_mocks_for_rspec; end
+
+    def teardown_mocks_for_rspec; end
+  end
+
+  attr_reader :workers
+
+  # What the run printed, its workers included, in that order.
+  def printed
+    @printed.string
+  end
+
+  # What it printed to standard error.
+  def warned
+    @warned.string
+  end
+
+  # For the groups of the run: they see what it has printed so far.
+  def helpers
+    printed = @printed
+    Module.new do
+      include WaitUntil
+
+      define_method(:wait_until_printed) { |text| wait_until { printed.string.include?(text) } }
+    end
+  end
+
+  # Yields the configuration of the run before it starts.
+  # @return [Integer] the exit status
+  def run_in_threads(command_line, test_env_number: nil)
+    @printed = StringIO.new
+    @warned = StringIO.new
+    args = ['--no-profile'] + Shellwords.split(command_line)
+    helpers = self.helpers
+    use_threads_for_processes(args, Workers.new(helpers))
+    RSpec.configuration.output_stream = RSpec.configuration.deprecation_stream = @printed
+    LoadsAlone.apply_to(RSpec.configuration)
+    RSpec.configuration.include(helpers)
+    yield RSpec.configuration if block_given?
+    run_with_streams(args, test_env_number)
+  ensure
+    @workers&.stop
+    RSpec.reset
+    # Cached for this directory again, as after `run_command`.
+    RSpec::Core::Metadata.relative_path_regex
+  end
+
+private
+
+  def use_threads_for_processes(args, workers)
+    @workers = workers
+    allow(RSpec::Support::RubyFeatures).to receive(:fork_supported?).and_return(false)
+    allow(RSpec::Core::Runner).to receive(:command_line).and_return([RSpec::Core.path_to_executable, args])
+    allow(RSpec::Core::Parallel::Coordinator).to receive(:new).and_wrap_original do |original, runner, count|
+      original.call(runner, count, :process => workers)
+    end
+    stub_const('STDOUT', Stream.new(:stdout, $stdout))
+    stub_const('STDERR', Stream.new(:stderr, $stderr))
+  end
+
+  def run_with_streams(args, test_env_number)
+    streams = $stdout, $stderr
+    $stdout = Stream.new(:stdout, @printed)
+    $stderr = Stream.new(:stderr, @warned)
+    delete_environment_variable('TEST_ENV_NUMBER')
+    set_environment_variable('TEST_ENV_NUMBER', test_env_number) if test_env_number
+    handle_current_dir_change do
+      cd('.') { RSpec::Core::Runner.run(args, $stderr, $stdout) }
+    end
+  rescue SystemExit => e
+    e.status
+  ensure
+    $stdout, $stderr = streams
+  end
+end
+
 # The longest group of rspec-core's suite: under `--parallel` it runs as parts in
 # several workers (each has its own aruba directory).
 RSpec.describe 'Parallel execution (--parallel)', :slow, :parallel_split => 4,
                :skip => !RSpec::Support::RubyFeatures.fork_supported? do
   include_context "aruba support"
   include ParallelRunProcess
+  include ParallelRunOutput
 
   # The coordinator refuses to nest inside another parallel worker, which is
   # what this very process is when rspec-core's suite runs under `--parallel`.
@@ -82,25 +396,6 @@ RSpec.describe 'Parallel execution (--parallel)', :slow, :parallel_split => 4,
         it { is_expected.to eq(6) }
       end
     "
-  end
-
-  # Timing differs between runs, and failures are numbered in the order they
-  # are reported, which for a parallel run is the order groups finish in.
-  # Frames below the spec files differ too because these specs run RSpec
-  # inside RSpec (the worker's stack goes through the coordinator's fork).
-  def normalize(output)
-    output.
-      gsub(/Finished in .*$/, 'Finished in X').
-      gsub(/\d+\.\d+ seconds/, 'X seconds').
-      gsub(/\d+(\.\d+)? seconds? average.*$/, 'X average').
-      gsub(/\(FAILED - \d+\)/, '(FAILED - N)').
-      gsub(/^(\s*)\d+(\.\d+)?\) /, '\\1N) ').
-      lines.reject { |line| line =~ /^\s*# / && line !~ %r{# \./spec/} }.join
-  end
-
-  def group_blocks(documentation_output)
-    body = documentation_output.split(/^Failures:$|^Pending:/).first
-    body.split(/\n(?=\S)/).map(&:strip).reject(&:empty?).reject { |block| block.start_with?("Randomized") }
   end
 
   it 'runs the groups across workers and reports one coherent run with the serial exit code' do
@@ -1442,5 +1737,816 @@ RSpec.describe 'Parallel execution without fork (spawned workers)', :slow do
     expect(stdout).to include("6 examples, 1 failure")
     expect(stderr.scan("did not exit within 1 second of finishing its last example group").size).to eq(2)
     expect(status.exitstatus).to eq(1)
+  end
+
+  it 'shows what spawned workers print with the groups that printed it, apart from the files formatters write' do
+    write_file 'spec/spec_helper.rb', ''
+    3.times do |i|
+      write_file_formatted "spec/p#{i}_spec.rb", "
+        RSpec.describe('P#{i}') do
+          it('prints') { $stdout.puts 'stdout of P#{i}'; $stderr.puts 'stderr of P#{i}'; system('echo subprocess of P#{i}') }
+          it('is silent') { }
+          it('warns') { RSpec.warning('warning of P#{i}', :call_site => nil); puts 'more of P#{i}' }
+        end
+      "
+    end
+    options = without_fork + %w[--parallel=2 --order defined]
+
+    status, stdout, stderr = rspec_process(*options, '--format', 'documentation', '--format', 'json', '--out', 'results.json')
+
+    expect(status.exitstatus).to eq(0)
+    3.times do |i|
+      expect(stdout).to match(/^P#{i}\nstdout of P#{i}\nsubprocess of P#{i}\s*\n  prints\n  is silent\nmore of P#{i}\n  warns\n/)
+      expect(stderr).to include("stderr of P#{i}\n", "WARNING: warning of P#{i}.")
+    end
+    expect(cd('.') { JSON.parse(File.read('results.json')) }['summary_line']).to eq('9 examples, 0 failures')
+  end
+
+  it 'exits with the status a spawned worker calls `exit` with', :skip => ParallelRunOutput::EXIT_FAILS_EXAMPLE do
+    write_suite "RSpec.describe('Exits') { it('exits') { both_workers_started; exit(2) } }"
+
+    status, stdout, _stderr = rspec_process(*without_fork, '--require', './spec/spec_helper', '--parallel=2')
+
+    expect(stdout).to include('is ending the run: the code it ran called `exit` or `abort` (status 2) in Exits exits')
+    expect(status.exitstatus).to eq(2)
+  end
+
+  it 'records statuses and run times that the next runs select and balance examples by' do
+    write_file 'spec/spec_helper.rb', "RSpec.configure { |c| c.example_status_persistence_file_path = 'examples.txt' }\n"
+    2.times do |i|
+      write_file_formatted "spec/r#{i}_spec.rb", "
+        RSpec.describe('R#{i}', :parallel_split => 2) do
+          it('passes') { }
+          it('fails') { raise 'broken' }
+          it('is pending') { pending 'not yet'; raise 'unfinished' }
+        end
+      "
+    end
+    options = without_fork + %w[--require ./spec/spec_helper --parallel=2]
+
+    status, stdout, _stderr = rspec_process(*options)
+    expect(stdout).to include('6 examples, 2 failures, 2 pending')
+    expect(status.exitstatus).to eq(1)
+    statuses = cd('.') { File.readlines('examples.txt').drop(2).map { |line| line.split(/\s+\|\s+?/) } }
+    expect(statuses.map { |row| row[1] }).to eq(%w[passed failed pending] * 2)
+    expect(statuses.map { |row| row[2] }).to all(match(/\A[\d.]+ seconds?\z/))
+
+    _status, stdout, stderr = rspec_process(*options, '--only-failures')
+    expect(stdout).to include('2 examples, 2 failures')
+    expect(stderr).not_to include('Ignoring `--parallel`')
+
+    status, stdout, stderr = rspec_process(*options, '--only-pending')
+    expect(stdout).to include('2 examples, 0 failures, 2 pending')
+    expect(stderr).not_to include('Ignoring `--parallel`')
+    expect(status.exitstatus).to eq(0)
+  end
+
+  it 'starts no workers for an --only-pending run that is about to abort for want of a status file' do
+    write_file_formatted 'spec/loaded_spec.rb', <<-'RUBY'
+      File.write("loaded_#{Process.pid}", '')
+      2.times { |i| RSpec.describe("L#{i}") { it('never runs') { } } }
+    RUBY
+
+    status, stdout, stderr = rspec_process(*without_fork, '--parallel=2', '--only-pending')
+
+    expect(status.exitstatus).to eq(1)
+    expect(stdout + stderr).to include('example_status_persistence_file_path')
+    expect(cd('.') { Dir['loaded_*'].size }).to eq(1)
+  end
+end
+
+# On every platform, and with the workers' side running in this process too.
+RSpec.describe 'Parallel execution in-process full-stack integration', :slow do
+  include_context "aruba support"
+  include ParallelRunOutput
+  include ParallelRunInThreads
+
+  # Keeps the examples and other notifications a run reports to its formatters.
+  let(:reported) { Hash.new { |hash, event| hash[event] = [] } }
+
+  def recorder(*events)
+    reported = self.reported
+    Class.new do
+      RSpec::Core::Formatters.register self, *events
+
+      def initialize(_output); end
+
+      events.each { |event| define_method(event) { |notification| reported[event] << notification } }
+    end
+  end
+
+  def reported_examples(*events)
+    events.flat_map { |event| reported[event].map(&:example) }.to_h { |example| [example.description, example] }
+  end
+
+  describe 'compared with a serial run' do
+    before do
+      write_file_formatted 'spec/alpha_spec.rb', <<-'RUBY'
+        RSpec.describe 'Alpha' do
+          it('passes') { expect(1).to eq(1) }
+          it('fails') { expect(1).to eq(2) }
+          it('is pending') { pending 'not yet'; expect(1).to eq(2) }
+          it('is fixed') { pending 'no longer broken' }
+          it('is skipped') { skip 'later' }
+          context 'nested' do
+            it('fails with a cause') { begin; raise 'root'; rescue; raise ArgumentError, 'wrapped'; end }
+          end
+        end
+      RUBY
+      write_file_formatted 'spec/beta_spec.rb', <<-'RUBY'
+        RSpec.describe 'Beta' do
+          it('aggregates', :aggregate_failures) { expect(1).to eq(2); expect(2).to eq(3) }
+          it('fails in an after hook too') { raise 'in the example' }
+          after { |example| raise 'in the hook' if example.description == 'fails in an after hook too' }
+        end
+        RSpec.describe('Beta cannot start') { before(:context) { raise 'in the context hook' }; it('fails') { } }
+      RUBY
+      write_file_formatted 'spec/gamma_spec.rb', <<-'RUBY'
+        RSpec.describe('Gamma', :parallel_split => 2) do
+          4.times { |i| it("passes #{i}") { expect(i).to be >= 0 } }
+        end
+      RUBY
+    end
+
+    it 'reports the same groups, examples and failures' do
+      options = '--order defined --format documentation'
+      expect(run_in_threads("#{options} --tag ~parallel_split")).to eq(1)
+      serial = normalize(printed)
+
+      expect(run_in_threads("#{options} --tag ~parallel_split --parallel=2")).to eq(1)
+
+      expect(workers.count).to eq(2)
+      parallel = normalize(printed)
+      expect(parallel).to include('9 examples, 6 failures, 2 pending')
+      expect(group_blocks(parallel)).to match_array(group_blocks(serial))
+      expect(parallel.lines.sort).to eq(serial.lines.sort)
+      expect(warned).to eq('')
+    end
+
+    it 'writes the same JSON, also for a group that runs in parts' do
+      serial, parallel = ['', '--parallel=3'].map do |option|
+        expect(run_in_threads("--order defined --format json #{option}")).to eq(1)
+        json = JSON.parse(printed)
+        json['examples'].each do |example|
+          example.delete('run_time')
+          example['exception']['backtrace'].select! { |frame| frame.start_with?('./spec/') } if example['exception']
+        end
+        [json['examples'].sort_by { |example| example['id'] }, json['summary_line']]
+      end
+
+      expect(parallel).to eq(serial)
+      expect(parallel.last).to eq('13 examples, 6 failures, 2 pending')
+    end
+  end
+
+  describe 'with run times recorded by an earlier run' do
+    # The example of a group without one waits for all the others, which are
+    # then all run, one after another, by the other worker.
+    it 'runs groups without one first and the others from the slowest to the fastest' do
+      write_file_formatted 'spec/groups_spec.rb', <<-'RUBY'
+        RSpec.configure { |c| c.example_status_persistence_file_path = 'spec/examples.txt' }
+        %w[fast seconds minutes].each do |name|
+          RSpec.describe(name) { it('runs') { File.open('order.txt', 'a') { |file| file.puts name } } }
+        end
+        RSpec.describe('new') { it('waits') { wait_until { File.exist?('order.txt') && File.readlines('order.txt').size == 3 } } }
+      RUBY
+      write_file 'spec/examples.txt', <<-'TXT'.gsub(/^ +/, '')
+        example_id                  | status | run_time               |
+        --------------------------- | ------ | ---------------------- |
+        ./spec/gone_spec.rb[1:1]    | passed | 9 minutes 9 seconds    |
+        ./spec/groups_spec.rb[1:1]  | passed | 0.25 seconds           |
+        ./spec/groups_spec.rb[2:1]  | passed | 59.5 seconds           |
+        ./spec/groups_spec.rb[3:1]  | failed | 1 minute 0.5 seconds   |
+        ./spec/groups_spec.rb[4:1]  | failed |                        |
+      TXT
+
+      expect(run_in_threads('--parallel=2 --order defined')).to eq(0)
+
+      cd('.') do
+        expect(File.readlines('order.txt').map(&:chomp)).to eq(%w[minutes seconds fast])
+        statuses = File.readlines('spec/examples.txt').drop(2).map { |line| line.split(/\s+\|\s+?/) }
+        expect(statuses.map(&:first)).to eq(Array.new(4) { |i| "./spec/groups_spec.rb[#{i + 1}:1]" })
+        expect(statuses.map { |row| row[1] }).to all(eq('passed'))
+        expect(statuses.map { |row| row[2] }).to all(match(/\A[\d.]+ seconds?\z/))
+      end
+    end
+
+    it 'gives the parts of a group tagged `parallel_split: N` about the same run time rather than number of examples' do
+      write_file_formatted 'spec/split_spec.rb', <<-'RUBY'
+        RSpec.configure { |c| c.example_status_persistence_file_path = 'examples.txt' }
+        RSpec.describe('Split', :parallel_split => 2) do
+          def record(name)
+            File.write(name, RSpec.configuration.parallel_worker_number.to_s)
+          end
+
+          it('slow') { record('slow'); wait_until { File.exist?('new') } }
+          it('fast') { record('fast'); wait_until { File.exist?('slow') } }
+          context('nested') { it('new') { record('new') } }
+        end
+      RUBY
+      write_file 'examples.txt', <<-'TXT'.gsub(/^ +/, '')
+        example_id                | status | run_time            |
+        ------------------------- | ------ | ------------------- |
+        ./spec/split_spec.rb[1:1] | passed | 2 minutes 5 seconds |
+        ./spec/split_spec.rb[1:2] | passed | 1 second            |
+      TXT
+
+      expect(run_in_threads('--parallel=2 --order defined')).to eq(0)
+
+      expect(printed).to include('3 examples, 0 failures')
+      slow, fast, new = cd('.') { %w[slow fast new].map { |file| File.read(file) } }
+      expect([slow, new].uniq.size).to eq(2)
+      expect(fast).to eq(slow).or eq(new)
+    end
+
+    it 'warns about groups it cannot run in parts, and runs them whole' do
+      write_file_formatted 'spec/whole_spec.rb', <<-'RUBY'
+        RSpec.configure { |c| c.register_ordering(:reversed) { |items| items.reverse } }
+        RSpec.describe('Too few', :parallel_split => 1) { 2.times { |i| it("e#{i}") { } } }
+        RSpec.describe('Reversed', :parallel_split => 2, :order => :reversed) { 2.times { |i| it("e#{i}") { } } }
+        RSpec.describe('Single', :parallel_split => 2) { it('e') { } }
+      RUBY
+
+      expect(run_in_threads('--parallel=2 --order defined --format documentation')).to eq(0)
+
+      expect(printed).to include("Too few\n  e0\n  e1\n", "Reversed\n  e1\n  e0\n", "Single\n  e\n")
+      expect(warned).to include('Ignoring `parallel_split: 1` on Too few (./spec/whole_spec.rb:2)',
+                                'Not splitting Reversed (./spec/whole_spec.rb:3) into parts: it orders examples with a custom ordering')
+    end
+
+    it 'goes on without them when the file has none' do
+      write_file_formatted 'spec/groups_spec.rb', <<-'RUBY'
+        RSpec.configure { |c| c.example_status_persistence_file_path = 'examples.txt' }
+        2.times { |i| RSpec.describe("G#{i}") { it('runs') { } } }
+      RUBY
+      write_file 'examples.txt', "example_id | status |\n---------- | ------ |\n"
+
+      expect(run_in_threads('--parallel=2')).to eq(0)
+      expect(printed).to include('2 examples, 0 failures')
+    end
+  end
+
+  describe 'what the workers print' do
+    before do
+      write_file_formatted 'spec/printing_spec.rb', <<-'RUBY'
+        RSpec.configure do |c|
+          c.before(:suite) { puts "before the suite of worker #{c.parallel_worker_number}" }
+          c.after(:suite) { puts "after the suite of worker #{c.parallel_worker_number}" }
+        end
+        3.times do |i|
+          RSpec.describe("P#{i}") do
+            it('prints') do
+              File.write("running_#{i}", '')
+              $stdout.puts "$stdout of P#{i}"
+              wait_until { Dir['running_*'].size > 1 }
+              STDOUT.puts "STDOUT of P#{i}"
+              $stderr.puts "$stderr of P#{i}"
+              RSpec.warning "warning of P#{i}", :call_site => nil
+              RSpec.deprecate "thing #{i}"
+            end
+            it('is silent') { }
+            it('prints again') { print "more of P#{i}\n" }
+          end
+        end
+      RUBY
+    end
+
+    def expect_all_warnings
+      3.times { |i| expect(warned).to include("$stderr of P#{i}\nWARNING: warning of P#{i}.\n") }
+    end
+
+    it 'is shown with the group that printed it by formatters that follow groups' do
+      expect(run_in_threads('--parallel=2 --order defined --format documentation')).to eq(0)
+
+      # What is printed outside of groups is shown as it comes.
+      in_groups = printed.gsub(/^(before|after) the suite.*\n/, '')
+      3.times do |i|
+        expect(in_groups).to include("P#{i}\n$stdout of P#{i}\nSTDOUT of P#{i}\n  prints\n  is silent\nmore of P#{i}\n  prints again\n")
+      end
+      3.times { |i| expect(printed).to include("thing #{i} is deprecated.") }
+      2.times { |i| expect(printed).to include("before the suite of worker #{i + 1}\n", "after the suite of worker #{i + 1}\n") }
+      expect_all_warnings
+    end
+
+    it 'is shown before the outcome of the example that printed it by formatters that do not' do
+      expect(run_in_threads('--parallel=2 --order defined --format progress')).to eq(0)
+
+      3.times { |i| expect(printed).to match(/^\.*\$stdout of P#{i}\n(.*\n)*\.*STDOUT of P#{i}\n(.*\n)*\.*more of P#{i}\n/) }
+      expect(printed.delete('^.').size).to be >= 9
+      expect(printed).to include('9 examples, 0 failures')
+      expect_all_warnings
+    end
+
+    it 'does not end up in the file of a formatter' do
+      expect(run_in_threads('--parallel=2 --format json --out results.json')).to eq(0)
+
+      results = cd('.') { JSON.parse(File.read('results.json')) }
+      expect(results['summary_line']).to eq('9 examples, 0 failures')
+      expect(printed).to include('$stdout of P0', 'STDOUT of P1', 'more of P2')
+      expect_all_warnings
+    end
+  end
+
+  it 'reports messages, deprecations, custom notifications and expectation counts of the workers, and runs their listeners' do
+    write_file_formatted 'spec/notifying_spec.rb', <<-'RUBY'
+      RSpec.configure do |c|
+        listener = Object.new
+        def listener.example_passed(notification)
+          notification.example.metadata[:screenshot] = "#{notification.example.description}.png"
+        end
+        c.before(:suite) do
+          c.reporter.register_listener(listener, :example_passed)
+          c.reporter.message("worker #{c.parallel_worker_number} draws from seed #{c.seed}")
+        end
+      end
+      RSpec.describe 'Notifying' do
+        let(:reporter) { RSpec.configuration.reporter }
+
+        it('sends messages') { reporter.message(:a_symbol); reporter.message(lambda { }) }
+        it('deprecates') do
+          RSpec.deprecate('old_thing', :replacement => 'new_thing')
+          reporter.deprecation(:deprecated => 'odd_thing', :call_site => lambda { })
+        end
+        it('publishes') { reporter.publish(:my_event, :answer => 42); reporter.publish(:my_event, :callback => lambda { }) }
+        it('counts') { 3.times { reporter.increment_expectation_count } }
+      end
+      RSpec.describe('Other') { it('waits for the other worker') { wait_until_printed('worker 1 '); wait_until_printed('worker 2 ') } }
+    RUBY
+    counted = 0
+    counter = Class.new do
+      RSpec::Core::Formatters.register self, :start
+
+      def initialize(_output); end
+
+      define_method(:start) do |_notification|
+        RSpec.configuration.reporter.define_singleton_method(:increment_expectation_count) { counted += 1 }
+      end
+    end
+
+    status = run_in_threads('--parallel=2 --seed 1234 --format progress') do |config|
+      config.add_formatter(counter)
+      config.add_formatter(recorder(:message, :deprecation, :my_event, :example_passed))
+    end
+
+    expect(status).to eq(0)
+    expect(printed.scan(/^\.*worker \d draws from seed 1234$/).size).to eq(2)
+    expect(printed.scan('Randomized with seed 1234').size).to eq(2) # before and after the run, as serially
+    messages = reported[:message].map(&:message)
+    expect(messages).to include(:a_symbol, a_string_starting_with('#<Proc:'))
+    expect(messages.grep(/could not forward the custom `my_event` notification because its options cannot be marshaled/).size).to eq(1)
+    expect(reported[:my_event].map(&:answer)).to eq([42])
+    old, odd = reported[:deprecation].sort_by(&:deprecated).reverse
+    expect(old).to have_attributes(:deprecated => 'old_thing', :replacement => 'new_thing',
+                                   :call_site => a_string_including('spec/notifying_spec.rb:'))
+    expect(odd).to have_attributes(:deprecated => 'odd_thing', :call_site => a_string_starting_with('#<Proc:'))
+    expect(counted).to eq(3)
+    expect(reported_examples(:example_passed).transform_values { |example| example.metadata[:screenshot] }).to include('counts' => 'counts.png')
+  end
+
+  describe 'exceptions raised in the workers' do
+    # Their classes are defined in the coordinating process too.
+    before do
+      stub_const('ParallelSpecError', Class.new(StandardError) do
+        attr_reader :code, :stream
+
+        def initialize(code, stream:)
+          super("failed with code #{code}")
+          @code = code
+          @stream = stream
+        end
+      end)
+      stub_const('ParallelSpecWrapper', Class.new(StandardError) do
+        def initialize(wrapped)
+          super('wraps')
+          @wrapped = wrapped
+        end
+
+        def backtrace
+          @wrapped.backtrace
+        end
+      end)
+    end
+
+    def failures
+      status = run_in_threads('--parallel=2 --order defined --format documentation') do |config|
+        config.add_formatter(recorder(:example_failed))
+      end
+      expect(status).to eq(1)
+      reported_examples(:example_failed).transform_values(&:exception)
+    end
+
+    def write_raising_suite(examples)
+      write_file_formatted 'spec/raising_spec.rb', "
+        RSpec.describe('Raising') do
+          #{examples.map { |description, code| "it(#{description.inspect}) { #{code} }" }.join("\n          ")}
+        end
+        RSpec.describe('Other') { it('passes') { } }
+      "
+    end
+
+    it 'keep their class, message, backtrace and causes' do
+      write_raising_suite(
+        'causes'     => "begin; begin; raise 'root'; rescue; raise KeyError, 'middle'; end; rescue; raise ArgumentError, 'top'; end",
+        'state'      => "raise ParallelSpecError.new(7, :stream => $stdout)",
+        'wrapper'    => "raise ParallelSpecWrapper.new(RuntimeError.new('x').tap { |e| e.set_backtrace(['./lib/wrapped.rb:3']) })",
+        'elsewhere'  => "raise RuntimeError, 'far away', ['./lib/app.rb:7']",
+        'nowhere'    => "e = RuntimeError.new('lost'); def e.backtrace; end; raise e",
+        'anonymous'  => "raise Class.new(StandardError), 'nameless'",
+        'unloaded'   => "e = Class.new(StandardError) { def self.name; 'Only::InTheWorker'; end }; raise e, 'local'",
+        'not a name' => "e = Class.new(StandardError) { def self.name; 'String'; end }; raise e, 'misnamed'"
+      )
+
+      raised = failures
+
+      causes = raised['causes']
+      expect(causes).to be_an(ArgumentError).and have_attributes(:message => 'top', :to_s => 'top', :inspect => '#<ArgumentError: top>')
+      expect(causes.class).to have_attributes(:name => 'ArgumentError', :to_s => 'ArgumentError', :inspect => 'ArgumentError')
+      expect(causes.cause).to be_a(KeyError).and have_attributes(:message => 'middle')
+      expect(causes.cause.cause).to be_a(RuntimeError).and have_attributes(:message => 'root', :cause => nil)
+      expect(raised['state']).to be_a(ParallelSpecError).and have_attributes(:message => 'failed with code 7', :code => nil)
+      expect(raised['state'].backtrace.first).to include('spec/raising_spec.rb:3')
+      expect(raised['wrapper']).to be_a(ParallelSpecWrapper).and have_attributes(:backtrace => ['./lib/wrapped.rb:3'], :backtrace_locations => nil)
+      expect(raised['elsewhere'].backtrace).to eq(['./lib/app.rb:7'])
+      expect(raised['nowhere'].backtrace).to be_nil
+      expect(raised['anonymous'].class).to have_attributes(:name => nil, :inspect => a_string_starting_with('#<Class:'))
+      expect(raised['unloaded'].class).to have_attributes(:name => 'Only::InTheWorker', :superclass => StandardError)
+      expect(raised['not a name'].class).to have_attributes(:name => 'String', :superclass => StandardError)
+      expect(printed).to include('Raising causes', '# --- Caused by: ---', "# RuntimeError:\n     #   root\n",
+                                 'Only::InTheWorker:', '(anonymous error class):')
+    end
+
+    it 'are reported when they cannot tell their message or are their own cause' do
+      write_raising_suite(
+        'mute'     => "e = RuntimeError.new; def e.message; raise IOError, 'mute'; end; raise e",
+        'detailed' => "e = RuntimeError.new('plain'); def e.detailed_message(**); raise 'no details'; end; raise e",
+        'opaque'   => "e = RuntimeError.new('visible'); def e.inspect; raise 'opaque'; end; raise e",
+        'cyclic'   => "e = RuntimeError.new('ouroboros'); def e.cause; self; end; raise e"
+      )
+
+      raised = failures
+
+      expect(raised.transform_values(&:message)).to eq(
+        'mute' => 'A RuntimeError for which `exception.message.to_s` raises IOError.',
+        'detailed' => 'plain', 'opaque' => 'visible', 'cyclic' => 'ouroboros'
+      )
+      expect(raised['detailed'].detailed_message).to eq('plain')
+      expect(raised['opaque'].inspect).to eq('#<RuntimeError: visible>')
+      expect(printed).to include('5 examples, 4 failures', 'raises IOError', 'plain', 'visible', 'ouroboros')
+    end
+
+    it 'keep the failures they aggregate' do
+      write_file_formatted 'spec/aggregating_spec.rb', <<-'RUBY'
+        RSpec.describe 'Aggregating' do
+          it('tagged', :aggregate_failures) { expect(1).to eq(2); expect(3).to eq(4); raise KeyError, 'other' }
+          it('labelled') { aggregate_failures('a label', :hook => lambda { }) { expect(5).to eq(6); expect(7).to eq(8) } }
+          context('with a failing hook') do
+            after { raise 'in the hook' }
+            it('hooked') { raise ArgumentError, 'in the example' }
+          end
+        end
+        RSpec.describe('Other') { it('passes') { } }
+      RUBY
+
+      raised = failures
+
+      expect(raised.values).to all(satisfy { |exception| RSpec::Core::MultipleExceptionError::InterfaceTag === exception })
+      expect(raised['tagged']).to be_a(RSpec::Expectations::MultipleExpectationsNotMetError)
+      expect(raised['tagged'].failures.size).to eq(2)
+      expect(raised['tagged'].other_errors).to match([an_instance_of(KeyError).or(be_a(KeyError))])
+      expect(raised['tagged'].exception_count_description).to eq('2 failures and 1 other error')
+      expect(raised['labelled'].aggregation_block_label).to eq('a label')
+      expect(raised['labelled'].aggregation_metadata).to eq(:hide_backtrace => false)
+      expect(raised['labelled'].summary).to include('Got 2 failures from failure aggregation block "a label"')
+      expect(raised['hooked'].all_exceptions.map(&:message)).to eq(['in the example', 'in the hook'])
+      expect(printed).to include('1.1) Failure/Error', '1.3) Failure/Error', 'KeyError:', 'in the hook')
+    end
+  end
+
+  it 'shows formatters what examples did to their metadata, as far as it can be sent' do
+    write_file_formatted 'spec/metadata_spec.rb', <<-'RUBY'
+      unhashable = Object.new
+      def unhashable.hash
+        raise 'no hash'
+      end
+
+      RSpec.describe 'Metadata', :gone => true, :tags => ['a'], :nested => { :list => [1] }, :odd => unhashable do
+        it('sets') { |example| example.metadata.update(:shot => 'a.png', 'string key' => { :size => 1 }) }
+        it('mutates', :tags => ['a'], :nested => { :list => [1] }) do |example|
+          example.metadata[:tags] << 'b'
+          example.metadata[:nested][:list] << 2
+        end
+        it('deletes', :own => 1) { |example| example.metadata.delete(:gone); example.metadata.delete(:own) }
+        it('cannot send', :kept => 'before') do |example|
+          example.metadata.update(:kept => lambda { }, :io => $stdin, :extended => 'text'.dup.extend(Module.new), :sent => 'yes')
+        end
+        it('cannot send again') { |example| example.metadata[:io] = $stdin }
+        it('skips') { |example| example.metadata[:extra_failure_lines] = ['more', lambda { }]; skip('later'.dup.extend(Module.new)) }
+        it('leaves alone') { }
+      end
+      RSpec.describe('Other') { it('passes') { } }
+    RUBY
+
+    status = run_in_threads('--parallel=2 --order defined') do |config|
+      config.add_formatter(recorder(:example_passed, :example_pending))
+    end
+
+    expect(status).to eq(0)
+    metadata = reported_examples(:example_passed, :example_pending).transform_values(&:metadata)
+    expect(metadata['sets']).to include(:shot => 'a.png', 'string key' => { :size => 1 }, :gone => true)
+    expect(metadata['mutates']).to include(:tags => %w[a b], :nested => { :list => [1, 2] })
+    expect(metadata['deletes'].keys).to include(:tags).and exclude(:gone, :own)
+    expect(metadata['cannot send']).to include(:kept => 'before', :sent => 'yes')
+    expect(metadata['cannot send'].keys).to exclude(:io, :extended)
+    expect(metadata['skips']).to include(:skip => true, :extra_failure_lines => ['more', a_string_starting_with('#<Proc:')])
+    expect(metadata['skips'][:execution_result].pending_message).to eq('later')
+    expect(metadata['leaves alone']).to include(:gone => true, :tags => ['a'])
+    [':kept', ':io', ':extended'].each do |key|
+      expect(warned.scan(/set example metadata #{key} to a value that cannot reach the formatters/).size).to eq(1)
+    end
+  end
+
+  it 'finishes a group described while it runs, whose examples only the worker knows, and says so once' do
+    write_file_formatted 'spec/dynamic_spec.rb', <<-'RUBY'
+      RSpec.describe 'Dynamic' do
+        it('defines a group') do
+          group = RSpec.describe('Defined later') { it('runs') { } }
+          group.run(RSpec.configuration.reporter)
+        end
+      end
+      RSpec.describe('Other') { it('passes') { } }
+    RUBY
+
+    expect(run_in_threads('--parallel=2')).to eq(0)
+
+    expect(printed).to include('2 examples, 0 failures')
+    expect(printed.scan('was not defined when the suite was loaded').size).to eq(2) # the group and its example
+  end
+
+  it 'stops the workers between examples once --fail-fast is met' do
+    write_file_formatted 'spec/fast_spec.rb', <<-'RUBY'
+      RSpec.describe('Fails') { it('fails') { wait_until { File.exist?('running') }; expect(1).to eq(2) } }
+      RSpec.describe('Runs') do
+        it('is running') { File.write('running', ''); wait_until_printed('F') }
+        50.times { |i| it("runs #{i}") { sleep 0.02 } }
+      end
+      RSpec.describe('Waits') { it('never runs') { File.write('ran', '') } }
+    RUBY
+
+    expect(run_in_threads('--parallel=2 --order defined --fail-fast')).to eq(1)
+
+    expect(printed[/^(\d+) examples?, 1 failure/, 1].to_i).to be_between(2, 51)
+    cd('.') { expect(File).not_to exist('ran') }
+  end
+
+  describe 'when a worker is interrupted' do
+    def write_interrupted_suite(times)
+      write_file_formatted 'spec/interrupted_spec.rb', "
+        RSpec.describe('Interrupted') do
+          it('is interrupted') { #{times}.times { interrupt_process } }
+          it('comes next') { File.write('next', '') }
+        end
+        RSpec.describe('Other') { it('waits') { wait_until_printed('Parallel worker') } }
+      "
+    end
+
+    it 'stops after the example it is running, and the others finish' do
+      write_interrupted_suite(1)
+
+      expect(run_in_threads('--parallel=2 --order defined')).to eq(1)
+
+      expect(printed).to include('stopped after Interrupted (./spec/interrupted_spec.rb:1) because `RSpec.world.wants_to_quit` was set',
+                                 '2 examples, 0 failures')
+      cd('.') { expect(File).not_to exist('next') }
+    end
+
+    it 'exits at once the second time, and another worker runs the rest of its group' do
+      write_interrupted_suite(2)
+
+      expect(run_in_threads('--parallel=2 --order defined')).to eq(1)
+
+      expect(printed).to match(/Parallel worker \d \(pid \d+\) exited unexpectedly \(exit status 1\) while running this example; 1 example of Interrupted/)
+      expect(printed).to include('3 examples, 1 failure', 'rspec ./spec/interrupted_spec.rb:2 # Interrupted is interrupted')
+      cd('.') { expect(File).to exist('next') }
+    end
+  end
+
+  describe 'when a worker is lost' do
+    it 'fails the example it was running, with the reason, as when that raises what RSpec does not rescue',
+       :skip => ParallelRunOutput::EXIT_FAILS_EXAMPLE do
+      write_file_formatted 'spec/lost_spec.rb', <<-'RUBY'
+        RSpec.describe('Out of memory') { it('dies') { raise NoMemoryError, 'none left' } }
+        RSpec.describe('Terminated') { it('dies') { raise SignalException, 'TERM' } }
+      RUBY
+
+      expect(run_in_threads('--parallel=2')).to eq(1)
+
+      expect(printed).to include('2 examples, 2 failures', 'Out of memory dies', 'Terminated dies')
+      expect(printed).to match(/exited unexpectedly \(exit status 1\) while running this example: the code it ran raised NoMemoryError \(none left\)\./)
+      expect(printed).to match(/exited unexpectedly \(killed by SIGTERM\) while running this example: it received SIGTERM\./)
+    end
+
+    it 'is replaced, but no more often than there are workers, and names what then did not run' do
+      write_file 'spec/crash_spec.rb', "6.times { |i| RSpec.describe(\"C\#{i}\") { it('crashes') { exit!(3) } } }\n"
+
+      expect(run_in_threads('--parallel=2 --order defined')).to eq(1)
+
+      expect(workers.count).to eq(4)
+      expect(printed.scan('was started in place of the lost worker').size).to eq(2)
+      expect(printed.scan('No further lost workers are replaced').size).to eq(1)
+      expect(printed).to include('4 examples, 4 failures')
+      expect(printed).to match(%r{2 examples of 2 example groups did not run because no worker remained to run them\. To run them: rspec '?\./spec/crash_spec\.rb\[5,6\]'?$})
+    end
+  end
+
+  describe 'when a worker calls `exit`' do
+    it 'ends the run with that status, no further examples starting', :skip => ParallelRunOutput::EXIT_FAILS_EXAMPLE do
+      write_file_formatted 'spec/exit_spec.rb', <<-'RUBY'
+        RSpec.describe('Exits') do
+          it('exits') { wait_until { File.exist?('running') }; exit(2) }
+          it('never runs') { File.write('ran', '') }
+        end
+        RSpec.describe('Runs') do
+          it('is running') { File.write('running', ''); wait_until_printed('is ending the run') }
+          it('does not start') { sleep 0.5 }
+          it('never runs either') { File.write('ran', '') }
+        end
+      RUBY
+
+      expect(run_in_threads('--parallel=2 --order defined')).to eq(2)
+
+      expect(printed).to include('is ending the run: the code it ran called `exit` or `abort` (status 2) in Exits exits (./spec/exit_spec.rb:2)',
+                                 'the run exits with status 2.', ', 0 failures')
+      cd('.') { expect(File).not_to exist('ran') }
+    end
+
+    it 'ends the run before any example when a `before(:suite)` hook does' do
+      write_file_formatted 'spec/exit_spec.rb', <<-'RUBY'
+        RSpec.configure { |c| c.before(:suite) { exit(4) } }
+        2.times { |i| RSpec.describe("E#{i}") { it('never runs') { File.write('ran', '') } } }
+      RUBY
+
+      expect(run_in_threads('--parallel=2')).to eq(4)
+
+      expect(printed).to include('is ending the run: the code it ran called `exit` or `abort` (status 4)', '0 examples, 0 failures')
+      cd('.') { expect(File).not_to exist('ran') }
+    end
+
+    it 'ends the run with the status of the last one, called by an `after(:suite)` hook', :skip => ParallelRunOutput::EXIT_FAILS_EXAMPLE do
+      write_file_formatted 'spec/exit_spec.rb', <<-'RUBY'
+        RSpec.configure { |c| c.after(:suite) { exit(5) if File.exist?("exited_#{c.parallel_worker_number}") } }
+        RSpec.describe('Exits') { it('exits') { File.write("exited_#{RSpec.configuration.parallel_worker_number}", ''); exit(4) } }
+        RSpec.describe('Runs') { it('is running') { } }
+      RUBY
+
+      expect(run_in_threads('--parallel=2 --order defined')).to eq(5)
+      expect(printed).to include('(status 4) in Exits exits', 'then an `after(:suite)` hook called `exit` or `abort` (status 5), so the run exits with status 5.')
+    end
+  end
+
+  it 'starts a worker per processor, but no more than there are spec files, for --parallel without a number' do
+    3.times { |i| write_file "spec/f#{i}_spec.rb", "RSpec.describe('F#{i}') { it('passes') { } }\n" }
+    allow(Etc).to receive(:nprocessors).and_return(64)
+
+    expect(run_in_threads('--parallel')).to eq(0)
+
+    expect(workers.count).to eq(3)
+    expect(printed).to include('3 examples, 0 failures')
+  end
+
+  it 'reports suite hooks that fail in a worker as errors outside of examples' do
+    write_file_formatted 'spec/hooks_spec.rb', <<-'RUBY'
+      RSpec.configure do |c|
+        c.before(:suite) { File.write("started_#{c.parallel_worker_number}", '') }
+        c.after(:suite) { raise ArgumentError, "teardown of worker #{c.parallel_worker_number}" }
+      end
+      2.times { |i| RSpec.describe("H#{i}") { it('waits for both workers') { wait_until { Dir['started_*'].size == 2 } } } }
+    RUBY
+
+    expect(run_in_threads('--parallel=2 --error-exit-code 3')).to eq(3)
+
+    expect(printed).to include('An error occurred in an `after(:suite)` hook.', 'ArgumentError:', 'teardown of worker 1', 'teardown of worker 2',
+                               '2 examples, 0 failures, 2 errors occurred outside of examples')
+  end
+
+  it 'aborts a worker that does not exit in time, showing what its threads were doing' do
+    write_file_formatted 'spec/hanging_spec.rb', <<-'RUBY'
+      RSpec.configure do |c|
+        c.parallel_shutdown_timeout = 0.1 if c.parallel_worker_number
+        c.after(:suite) { sleep if File.exist?("hangs_#{c.parallel_worker_number}") }
+      end
+      RSpec.describe('Hangs') { it('passes') { File.write("hangs_#{RSpec.configuration.parallel_worker_number}", '') } }
+      RSpec.describe('Other') { it('passes') { } }
+    RUBY
+
+    expect(run_in_threads('--parallel=2 --error-exit-code 3')).to eq(3)
+
+    expect(printed).to include('failed while shutting down (exit status 1)', '2 examples, 0 failures, 1 error occurred outside of examples')
+    expect(warned).to include('did not exit within 0.1 seconds of finishing its last example group; aborting it.', 'Threads at this point:',
+                              '(this watchdog)', 'spec/hanging_spec.rb:3')
+  end
+
+  describe 'loading the spec files' do
+    it 'does not use workers that fail to load them or load other examples than the coordinating process' do
+      write_file_formatted 'spec/a_spec.rb', <<-'RUBY'
+        puts 'printed while loading'
+        RSpec.configure { |c| c.add_formatter(:progress, 'from_spec.txt') }
+        RSpec.describe('A') do
+          it('runs in the only worker left') do
+            wait_until_printed('could not load the spec files')
+            wait_until_printed('loaded other examples')
+            File.write('worker', RSpec.configuration.parallel_worker_number.to_s)
+          end
+        end
+      RUBY
+      write_file_formatted 'spec/b_spec.rb', <<-'RUBY'
+        raise ArgumentError, 'not in this one' if RSpec.configuration.parallel_worker_number == 2
+        RSpec.describe('B') { it('passes') { }; it('is extra') { } if RSpec.configuration.parallel_worker_number == 3 }
+      RUBY
+      write_file_formatted 'spec/c_spec.rb', <<-'RUBY'
+        # Loaded only once the others are not used, so that they are not dismissed first.
+        RSpec.describe("C#{' extra' if RSpec.configuration.parallel_worker_number == 3}") do
+          (RSpec.configuration.parallel_worker_number == 3 ? 2 : 1).times { |i| it("passes #{i}") { } }
+        end
+      RUBY
+
+      expect(run_in_threads('--parallel=3 --order defined --format progress')).to eq(1)
+
+      expect(printed.scan('printed while loading').size).to eq(1)
+      expect(printed).to match(%r{Parallel worker 2 \(pid \d+\) could not load the spec files: An error occurred while loading \./spec/b_spec\.rb.* ArgumentError: not in this one, so it was not used\.})
+      expect(printed).to match(%r{Parallel worker 3 \(pid \d+\) loaded other examples than this process from \./spec/b_spec\.rb and 1 more spec file \(})
+      expect(printed).to include('3 examples, 0 failures, 2 errors occurred outside of examples')
+      expect(cd('.') { File.read('from_spec.txt') }).to include('3 examples, 0 failures')
+      expect(cd('.') { File.read('worker') }).to eq('1')
+    end
+
+    it 'ends the run, dismissing the workers, when it fails in the coordinating process, as it ends a serial run' do
+      write_file 'spec/broken_spec.rb', "raise 'broken everywhere'\n"
+      write_file 'spec/fine_spec.rb', "2.times { |i| RSpec.describe(\"F\#{i}\") { it('never runs') { File.write('ran', '') } } }\n"
+
+      expect(run_in_threads('--parallel=2')).to eq(1)
+
+      expect(workers.count).to eq(2)
+      expect(printed.scan('An error occurred while loading ./spec/broken_spec.rb').size).to eq(1)
+      expect(printed).to include('0 examples, 0 failures, 1 error occurred outside of examples')
+      expect(printed).not_to include('Parallel worker')
+      cd('.') { expect(File).not_to exist('ran') }
+    end
+  end
+
+  describe 'when the run is to be serial after all' do
+    before do
+      write_file 'spec/serial_spec.rb', "2.times { |i| RSpec.describe(\"S\#{i}\") { it('runs here') { expect(RSpec.configuration.parallel_worker_number).to be_nil } } }\n"
+    end
+
+    it 'starts no workers for --dry-run' do
+      expect(run_in_threads('--parallel=2 --dry-run')).to eq(0)
+
+      expect(workers.count).to eq(0)
+      expect(printed).to include('2 examples, 0 failures')
+      expect(warned).to eq('')
+    end
+
+    it 'warns when it was not started by the `rspec` command, which its workers would have to run' do
+      status = run_in_threads('--parallel=2') { allow(RSpec::Core::Runner).to receive(:command_line).and_return(nil) }
+
+      expect(status).to eq(0)
+      expect(workers.count).to eq(0)
+      expect(warned).to include('Ignoring `--parallel`: without `fork`', 'Running serially')
+      expect(printed).to include('2 examples, 0 failures')
+    end
+
+    it 'warns inside a worker of another parallel run' do
+      expect(run_in_threads('--parallel=2', :test_env_number => '2')).to eq(0)
+
+      expect(workers.count).to eq(0)
+      expect(warned).to include('Ignoring `--parallel`: this process is already a worker of a parallel test run (TEST_ENV_NUMBER is set)')
+      expect(printed).to include('2 examples, 0 failures')
+    end
+
+    %w[--only-failures --only-pending].each do |option|
+      it "warns when a spec file sets the status file that #{option} needs, too late" do
+        write_file 'spec/config_spec.rb', "RSpec.configure { |c| c.example_status_persistence_file_path = 'examples.txt' }\n"
+        write_file 'examples.txt', <<-'TXT'.gsub(/^ +/, '')
+          example_id                 | status  | run_time    |
+          -------------------------- | ------- | ----------- |
+          ./spec/serial_spec.rb[1:1] | failed  | 0.1 seconds |
+          ./spec/serial_spec.rb[2:1] | pending | 0.1 seconds |
+        TXT
+
+        expect(run_in_threads("--parallel=2 #{option}")).to eq(0)
+
+        expect(workers.count).to eq(0)
+        expect(warned).to include('Ignoring `--parallel`: `config.example_status_persistence_file_path` (for `--only-failures` / ' \
+                                  '`--only-pending`) was set while the spec files were loading')
+        expect(printed).to include('1 example, 0 failures')
+      end
+    end
+
+    it 'dismisses the workers when there is only one group to run' do
+      expect(run_in_threads('--parallel=2 --example S1')).to eq(0)
+
+      expect(workers.count).to eq(2)
+      expect(printed).to include('1 example, 0 failures')
+    end
   end
 end

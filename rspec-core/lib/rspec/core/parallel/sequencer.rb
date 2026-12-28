@@ -86,10 +86,6 @@ module RSpec
           end
         end
 
-        def sequenced?
-          @sequenced
-        end
-
         # Without sequencing nothing is ever queued, so the notifications below
         # reach the reporter without an {Event} being made of each.
         def group_started(worker, group, bytes=0)
