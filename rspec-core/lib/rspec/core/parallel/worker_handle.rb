@@ -133,6 +133,7 @@ module RSpec
         def close_all
           close_parent_ends
           close_child_ends
+          @output&.close
         end
 
         def idle?

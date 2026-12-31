@@ -129,6 +129,7 @@ module RSpec
           return no_more_replacements if @replacements >= @worker_count
           return unless (starter = replacement_starter)
 
+          Parallel.flush_output(@configuration)
           @replacements += 1
           replacement = start_worker(worker.number, @load_themselves ? nil : @units, starter, @replacements + 1)
           return unless replacement
