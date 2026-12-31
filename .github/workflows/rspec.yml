@@ -101,6 +101,12 @@ jobs:
         ruby:
           - '3.4'
       fail-fast: false
+    # In the library's directory, as the other jobs: from the repository's
+    # root `rspec` finds no examples.
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.library }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,6 +114,6 @@ jobs:
       - uses: ruby/setup-ruby@c04864c8440636611d91260c6d4f607989d5d39e # v1.351.0
         with:
           ruby-version: ${{ matrix.ruby }}
-          bundler-cache: true
       - run: choco install ansicon
+      - run: ../script/bundle
       - run: bundle exec rspec --backtrace

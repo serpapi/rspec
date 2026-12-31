@@ -6,6 +6,31 @@ module ArubaLoader
   with_isolated_stderr do
     require 'aruba/api'
   end
+
+  # Each parallel worker (`rspec --parallel`, parallel_tests, ...) gets its own
+  # working directory: `setup_aruba` wipes it, which would pull the directory
+  # out from under the other workers' `cd`.
+  def self.working_directory_suffix
+    "aruba#{ENV['TEST_ENV_NUMBER']}"
+  end
+
+  def self.working_directory
+    "tmp/#{working_directory_suffix}"
+  end
+end
+
+RSpec.configure do |c|
+  # In a `before(:suite)` hook because `rspec --parallel` forks its workers,
+  # which set `TEST_ENV_NUMBER`, after the suite has loaded.
+  c.before(:suite) do
+    Aruba.configure do |config|
+      if Aruba::VERSION >= '3.0'
+        config.working_directory_suffix = ArubaLoader.working_directory_suffix
+      else
+        config.working_directory = ArubaLoader.working_directory
+      end
+    end
+  end
 end
 
 RSpec.shared_context "aruba support" do
@@ -14,6 +39,10 @@ RSpec.shared_context "aruba support" do
 
   let(:stderr) { StringIO.new }
   let(:stdout) { StringIO.new }
+
+  def aruba_working_directory
+    ArubaLoader.working_directory
+  end
 
   if Aruba::VERSION >= '3.0'
     before { aruba.setup }
